@@ -39,6 +39,8 @@ fn frame_write(s: &mut TcpStream, data: &[u8]) -> Result<()> {
     s.write_all(&bytes).map_err(|e| e.to_string())
 }
 pub fn handshake(s: &mut TcpStream, controller: bool) -> Result<(String, Cipher)> {
+    // macOS can pass the listener's O_NONBLOCK flag to an accepted socket.
+    s.set_nonblocking(false).map_err(|e| e.to_string())?;
     let err = |e: snow::Error| e.to_string();
     let builder = Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().map_err(err)?);
     let keys = builder.generate_keypair().map_err(err)?;
@@ -98,14 +100,18 @@ mod tests {
     fn authenticated_loopback() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
+        let (accepted, ready) = std::sync::mpsc::channel();
         let peer = std::thread::spawn(move || {
             let mut s = l.accept().unwrap().0;
+            s.set_nonblocking(true).unwrap();
+            accepted.send(()).unwrap();
             let (code, c) = handshake(&mut s, false).unwrap();
             assert_eq!(recv(&mut s, &c).unwrap(), Msg::Enter(1, 5000));
             send(&mut s, &c, &Msg::Ready).unwrap();
             code
         });
         let mut s = TcpStream::connect(addr).unwrap();
+        ready.recv().unwrap();
         let (code, c) = handshake(&mut s, true).unwrap();
         send(&mut s, &c, &Msg::Enter(1, 5000)).unwrap();
         assert_eq!(recv(&mut s, &c).unwrap(), Msg::Ready);
