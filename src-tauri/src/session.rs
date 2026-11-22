@@ -234,12 +234,16 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     let mut read = socket.try_clone().map_err(|e| e.to_string())?;
     let (net_tx, net_rx) = mpsc::sync_channel(1024);
     let reader_cipher = cipher.clone();
+    let worker = thread::current();
     let reader = thread::spawn(move || {
         while let Ok(msg) = wire::recv(&mut read, &reader_cipher) {
             if net_tx.try_send(msg).is_err() {
                 break;
             }
+            worker.unpark();
         }
+        drop(net_tx);
+        worker.unpark();
     });
     let (out, events) = mpsc::sync_channel(2048);
     let hook = if controller {
@@ -256,10 +260,11 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
             "已连接 · 等待主控跨屏"
         },
     );
-    let mut receiver = None;
+    let mut receiver: Option<Receiver> = None;
     let mut saved = None;
     let mut enter_sent = None;
     let mut probe_sent = None;
+    let mut next_probe = Instant::now();
     let mut input_samples = std::collections::VecDeque::new();
     let mut switch_samples = std::collections::VecDeque::new();
     let result = (|| {
@@ -283,13 +288,18 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                 wire::send(&mut socket, &cipher, &Msg::Pulse)?;
                 pulse = Instant::now();
             }
+            let mut drained_net = 0;
             for _ in 0..128 {
                 match net_rx.try_recv() {
                     Ok(m) => {
+                        drained_net += 1;
                         seen = Instant::now();
                         match m {
                             Msg::Pulse => {}
                             Msg::Probe if !controller => {
+                                if let Some(r) = receiver.as_mut() {
+                                    r.flush_motion()?;
+                                }
                                 wire::send(&mut socket, &cipher, &Msg::ProbeAck)?
                             }
                             Msg::ProbeAck if controller => {
@@ -320,6 +330,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                             Msg::Input(k, a, b) if !controller => {
                                 if let Some(r) = &mut receiver {
                                     if let Some(y) = r.apply(k, a, b)? {
+                                        r.flush_motion()?;
                                         receiver = None;
                                         wire::send(&mut socket, &cipher, &Msg::Back(y))?;
                                         phase("local", "已连接 · 等待主控跨屏");
@@ -345,13 +356,18 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                     Err(TryRecvError::Disconnected) => return Err("对端断开或连接超时".into()),
                 }
             }
+            if let Some(r) = receiver.as_mut() {
+                r.flush_motion()?;
+            }
             let mut input_start = None;
+            let mut drained_local = 0;
             for _ in 0..128 {
                 if !live() {
                     break;
                 }
                 match events.try_recv() {
                     Ok(m) => {
+                        drained_local += 1;
                         if matches!(m, Msg::Enter(..)) {
                             enter_sent = Some(Instant::now());
                         }
@@ -363,11 +379,15 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                     Err(_) => break,
                 }
             }
-            if probe_sent.is_none() && input_start.is_some() {
+            if probe_sent.is_none() && input_start.is_some() && Instant::now() >= next_probe {
                 wire::send(&mut socket, &cipher, &Msg::Probe)?;
                 probe_sent = input_start;
+                next_probe = Instant::now() + Duration::from_millis(100);
             }
-            thread::sleep(POLL);
+            if drained_net < 128 && drained_local < 128 {
+                // Both producers wake us after enqueueing. A wake before park is retained.
+                thread::park_timeout(Duration::from_millis(30));
+            }
         }
         Ok(())
     })();

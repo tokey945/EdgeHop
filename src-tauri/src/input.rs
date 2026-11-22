@@ -43,6 +43,7 @@ pub struct Capture {
     side: i32,
     pressed: HashSet<(i32, i32)>,
     tx: SyncSender<Msg>,
+    worker: std::thread::Thread,
 }
 impl Capture {
     pub fn new(side: i32, desktop: Desktop, tx: SyncSender<Msg>) -> Self {
@@ -52,6 +53,7 @@ impl Capture {
             side,
             pressed: HashSet::new(),
             tx,
+            worker: std::thread::current(),
         }
     }
     fn observe(&mut self, k: i32, a: i32, b: i32) -> (bool, Option<Msg>) {
@@ -97,9 +99,13 @@ pub extern "C" fn km_event(k: i32, a: i32, b: i32) -> i32 {
         return (k == 6) as i32;
     }
     let (suppress, msg) = c.observe(k, a, b);
-    if msg.is_some_and(|m| c.tx.try_send(m).is_err()) {
-        LIVE.store(false, Ordering::Release);
-        return 0;
+    if let Some(msg) = msg {
+        if c.tx.try_send(msg).is_err() {
+            LIVE.store(false, Ordering::Release);
+            c.worker.unpark();
+            return 0;
+        }
+        c.worker.unpark();
     }
     suppress as i32
 }
@@ -123,6 +129,7 @@ pub struct Receiver {
     x: i32,
     y: i32,
     desktop: Desktop,
+    motion_pending: bool,
 }
 impl Receiver {
     pub fn enter(desktop: Desktop, side: i32, y: i32) -> Result<Self> {
@@ -137,19 +144,31 @@ impl Receiver {
             x,
             y,
             desktop,
+            motion_pending: false,
         })
     }
-    pub fn apply(&mut self, k: i32, a: i32, b: i32) -> Result<Option<i32>> {
-        let (p, q) = match k {
-            MOVE => {
-                (self.x, self.y) = self.desktop.advance((self.x, self.y), a, b);
-                if self.held.is_empty() && a.signum() == -self.side {
-                    if let Some(y) = self.desktop.crossing(-self.side, (self.x, self.y)) {
-                        return Ok(Some(y));
-                    }
-                }
-                (self.x, self.y)
+    pub fn flush_motion(&mut self) -> Result<()> {
+        if self.motion_pending {
+            if unsafe { km_inject(MOVE, self.x, self.y) } == 0 {
+                return Err("系统拒绝移动光标".into());
             }
+            self.motion_pending = false;
+        }
+        Ok(())
+    }
+    pub fn apply(&mut self, k: i32, a: i32, b: i32) -> Result<Option<i32>> {
+        if k == MOVE {
+            (self.x, self.y) = self.desktop.advance((self.x, self.y), a, b);
+            self.motion_pending = true;
+            if self.held.is_empty() && a.signum() == -self.side {
+                if let Some(y) = self.desktop.crossing(-self.side, (self.x, self.y)) {
+                    return Ok(Some(y));
+                }
+            }
+            return Ok(None);
+        }
+        self.flush_motion()?;
+        let (p, q) = match k {
             KEY | BUTTON
                 if (0..=1).contains(&b)
                     && (if k == KEY {
@@ -205,7 +224,25 @@ mod tests {
             x: 1,
             y: 100,
             desktop: Desktop::single(640, 480),
+            motion_pending: false,
         }
+    }
+    #[test]
+    fn queued_motion_keeps_path_and_flushes_before_click() {
+        INJECTED.with_borrow_mut(Vec::clear);
+        let mut r = receiver();
+        r.apply(MOVE, 1000, 0).unwrap();
+        r.apply(MOVE, -10, 4).unwrap();
+        r.apply(BUTTON, 1, 1).unwrap();
+        r.apply(MOVE, 3, 2).unwrap();
+        r.flush_motion().unwrap();
+        r.flush_motion().unwrap();
+        INJECTED.with_borrow(|e| {
+            assert_eq!(
+                e.as_slice(),
+                &[(MOVE, 629, 104), (BUTTON, 1, 1), (MOVE, 632, 106)]
+            )
+        });
     }
     #[test]
     fn disconnect_releases_only_session_owned_inputs() {
