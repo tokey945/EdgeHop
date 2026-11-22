@@ -53,6 +53,13 @@ int km_bounds(int *w, int *h) {
   *h = (int)r.size.height;
   return *w > 2 && *h > 2;
 }
+int km_screens(void *context, KmAddScreen add) {
+  int w, h;
+  if (!km_bounds(&w, &h))
+    return 0;
+  add(context, (KmRect){0, 0, w, h});
+  return 1;
+}
 int km_position(int *x, int *y) {
   CGEventRef e = CGEventCreate(NULL);
   if (!e)

@@ -9,10 +9,23 @@ int km_permission(int controller) {
   return 1;
 }
 int km_granted(int controller) { return km_permission(controller); }
-int km_bounds(int *w, int *h) {
-  *w = GetSystemMetrics(SM_CXSCREEN);
-  *h = GetSystemMetrics(SM_CYSCREEN);
-  return *w > 2 && *h > 2 && GetSystemMetrics(SM_CMONITORS) == 1;
+typedef struct {
+  void *context;
+  KmAddScreen add;
+} ScreenList;
+static BOOL CALLBACK screen(HMONITOR monitor, HDC dc, LPRECT rect,
+                            LPARAM param) {
+  (void)monitor;
+  (void)dc;
+  ScreenList *list = (ScreenList *)param;
+  KmRect r = {rect->left, rect->top, rect->right, rect->bottom};
+  list->add(list->context, r);
+  return TRUE;
+}
+int km_screens(void *context, KmAddScreen add) {
+  SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  ScreenList list = {context, add};
+  return EnumDisplayMonitors(NULL, NULL, screen, (LPARAM)&list);
 }
 int km_position(int *x, int *y) {
   POINT p;
@@ -40,12 +53,7 @@ static LRESULT CALLBACK mouse(int n, WPARAM msg, LPARAM param) {
             !(GetAsyncKeyState(VK_MENU) & 0x8000) &&
             !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
             !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
-          int w = GetSystemMetrics(SM_CXSCREEN),
-              h = GetSystemMetrics(SM_CYSCREEN);
-          if (h > 1 &&
-              ((e->pt.x <= 0 && dx < 0) || (e->pt.x >= w - 1 && dx > 0)))
-            km_event(KM_EDGE, dx > 0 ? 1 : -1,
-                     (int)(10000LL * e->pt.y / (h - 1)));
+          km_boundary(dx > 0 ? 1 : -1, e->pt.x, e->pt.y);
         }
       }
     } else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
@@ -96,6 +104,7 @@ static LRESULT CALLBACK keyboard(int n, WPARAM msg, LPARAM param) {
   return CallNextHookEx(NULL, n, msg, param);
 }
 void km_run(void) {
+  SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse, GetModuleHandleW(NULL), 0);
   key_hook =
       SetWindowsHookExW(WH_KEYBOARD_LL, keyboard, GetModuleHandleW(NULL), 0);
@@ -140,12 +149,20 @@ int km_inject(int kind, int a, int b) {
       in.mi.dwFlags = a ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
       in.mi.mouseData = (DWORD)(a ? a : b);
     } else if (kind == KM_MOVE) {
-      int w, h;
-      if (!km_bounds(&w, &h))
+      int w = GetSystemMetrics(SM_CXVIRTUALSCREEN),
+          h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+      if (w < 1 || h < 1)
         return 0;
-      in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-      in.mi.dx = (LONG)(((long long)a * 65536 + 32768) / w);
-      in.mi.dy = (LONG)(((long long)b * 65536 + 32768) / h);
+      in.mi.dwFlags =
+          MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+      in.mi.dx =
+          (LONG)((((long long)a - GetSystemMetrics(SM_XVIRTUALSCREEN)) * 65536 +
+                  32768) /
+                 w);
+      in.mi.dy =
+          (LONG)((((long long)b - GetSystemMetrics(SM_YVIRTUALSCREEN)) * 65536 +
+                  32768) /
+                 h);
     } else
       return 0;
   }

@@ -1,4 +1,7 @@
-use crate::wire::{Msg, Result};
+use crate::{
+    desktop::Desktop,
+    wire::{Msg, Result},
+};
 use std::{
     collections::HashSet,
     sync::{
@@ -15,7 +18,6 @@ pub const WHEEL: i32 = 4;
 extern "C" {
     pub fn km_run();
     pub fn km_permission(controller: i32) -> i32;
-    fn km_bounds(w: *mut i32, h: *mut i32) -> i32;
     fn km_position(x: *mut i32, y: *mut i32) -> i32;
     fn km_warp(x: i32, y: i32);
     #[cfg(not(test))]
@@ -28,25 +30,6 @@ unsafe fn km_inject(kind: i32, a: i32, b: i32) -> i32 {
     INJECTED.with_borrow_mut(|events| events.push((kind, a, b)));
     1
 }
-pub fn bounds() -> Result<(i32, i32)> {
-    let (mut w, mut h) = (0, 0);
-    if unsafe { km_bounds(&mut w, &mut h) } == 0 {
-        Err("原型要求每台电脑恰有一块活动屏幕".into())
-    } else {
-        Ok((w, h))
-    }
-}
-pub fn place(edge: i32, y: i32) -> Result<()> {
-    let (w, h) = bounds()?;
-    unsafe { km_warp(if edge > 0 { w - 2 } else { 1 }, from_ratio(y, h)) };
-    Ok(())
-}
-fn from_ratio(y: i32, height: i32) -> i32 {
-    ((y.clamp(0, 10000) as i64 * (height - 1) as i64 + 5000) / 10000) as i32
-}
-fn ratio(y: i32, h: i32) -> i32 {
-    (10000_i64 * y as i64 / (h - 1) as i64) as i32
-}
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Mode {
@@ -55,14 +38,16 @@ pub enum Mode {
     Remote,
 }
 pub struct Capture {
+    desktop: Desktop,
     pub mode: Mode,
     side: i32,
     pressed: HashSet<(i32, i32)>,
     tx: SyncSender<Msg>,
 }
 impl Capture {
-    pub fn new(side: i32, tx: SyncSender<Msg>) -> Self {
+    pub fn new(side: i32, desktop: Desktop, tx: SyncSender<Msg>) -> Self {
         Self {
+            desktop,
             mode: Mode::Local,
             side,
             pressed: HashSet::new(),
@@ -118,10 +103,18 @@ pub extern "C" fn km_event(k: i32, a: i32, b: i32) -> i32 {
     }
     suppress as i32
 }
-pub fn center() -> Result<()> {
-    let (w, h) = bounds()?;
-    unsafe { km_warp(w / 2, h / 2) };
-    Ok(())
+#[no_mangle]
+pub extern "C" fn km_boundary(side: i32, x: i32, y: i32) {
+    let entry = {
+        let guard = capture().lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|c| c.side == side && c.mode == Mode::Local)
+            .and_then(|c| c.desktop.crossing(side, (x, y)))
+    };
+    if let Some(y) = entry {
+        km_event(5, side, y);
+    }
 }
 
 pub struct Receiver {
@@ -129,35 +122,31 @@ pub struct Receiver {
     side: i32,
     x: i32,
     y: i32,
-    w: i32,
-    h: i32,
+    desktop: Desktop,
 }
 impl Receiver {
-    pub fn enter(side: i32, y: i32) -> Result<Self> {
+    pub fn enter(desktop: Desktop, side: i32, y: i32) -> Result<Self> {
         if ![-1, 1].contains(&side) || !(0..=10000).contains(&y) {
             return Err("无效的切换坐标".into());
         }
-        let (w, h) = bounds()?;
-        place(-side, y)?;
+        let (x, y) = desktop.entry(-side, y);
+        restore((x, y));
         Ok(Self {
             held: HashSet::new(),
             side,
-            x: if side > 0 { 1 } else { w - 2 },
-            y: from_ratio(y, h),
-            w,
-            h,
+            x,
+            y,
+            desktop,
         })
     }
     pub fn apply(&mut self, k: i32, a: i32, b: i32) -> Result<Option<i32>> {
         let (p, q) = match k {
             MOVE => {
-                self.x = self.x.saturating_add(a).clamp(0, self.w - 1);
-                self.y = self.y.saturating_add(b).clamp(0, self.h - 1);
-                if self.held.is_empty()
-                    && ((self.side > 0 && self.x == 0 && a < 0)
-                        || (self.side < 0 && self.x == self.w - 1 && a > 0))
-                {
-                    return Ok(Some(ratio(self.y, self.h)));
+                (self.x, self.y) = self.desktop.advance((self.x, self.y), a, b);
+                if self.held.is_empty() && a.signum() == -self.side {
+                    if let Some(y) = self.desktop.crossing(-self.side, (self.x, self.y)) {
+                        return Ok(Some(y));
+                    }
                 }
                 (self.x, self.y)
             }
@@ -215,8 +204,7 @@ mod tests {
             side: 1,
             x: 1,
             y: 100,
-            w: 640,
-            h: 480,
+            desktop: Desktop::single(640, 480),
         }
     }
     #[test]
@@ -245,6 +233,7 @@ mod tests {
     }
     #[test]
     fn scaled_entry_roundtrip() {
+        use crate::desktop::{from_ratio, ratio};
         for h in [720, 1080, 1440, 2160] {
             for y in [0, 2310, 5000, 9980, 10000] {
                 assert!((ratio(from_ratio(y, h), h) - y).abs() < 15)
@@ -254,7 +243,7 @@ mod tests {
     #[test]
     fn crossing_only_with_free_keys() {
         let (tx, _) = std::sync::mpsc::sync_channel(2);
-        let mut c = Capture::new(1, tx);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx);
         c.observe(KEY, 29, 1);
         assert!(c.observe(5, 1, 100).1.is_none());
         c.observe(KEY, 29, 0);

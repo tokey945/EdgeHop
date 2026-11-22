@@ -172,7 +172,7 @@ fn connect(controller: bool, ip: Ipv4Addr) -> Result<TcpStream> {
     }
 }
 fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
-    input::bounds()?;
+    let desktop = crate::desktop::Desktop::read()?;
     if unsafe { input::km_permission(controller as i32) } == 0 {
         return Err(
             "请在系统设置的隐私与安全性中允许辅助功能；主控还需输入监控，然后重新打开应用".into(),
@@ -243,7 +243,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     });
     let (out, events) = mpsc::sync_channel(2048);
     let hook = if controller {
-        *input::capture().lock().unwrap() = Some(Capture::new(side, out));
+        *input::capture().lock().unwrap() = Some(Capture::new(side, desktop.clone(), out));
         Some(thread::spawn(|| unsafe { input::km_run() }))
     } else {
         None
@@ -274,7 +274,9 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                 if unsafe { km_granted(controller as i32) } == 0 {
                     return Err("系统输入权限已撤销".into());
                 }
-                input::bounds()?;
+                if crate::desktop::Desktop::read()? != desktop {
+                    return Err("屏幕布局已改变，请重新连接".into());
+                }
                 perm = Instant::now();
             }
             if pulse.elapsed() >= Duration::from_millis(300) {
@@ -296,7 +298,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                                 }
                             }
                             Msg::Enter(s, y) if !controller && receiver.is_none() => {
-                                receiver = Some(Receiver::enter(s, y)?);
+                                receiver = Some(Receiver::enter(desktop.clone(), s, y)?);
                                 wire::send(&mut socket, &cipher, &Msg::Ready)?;
                                 phase("remote", "正在接收对端键鼠");
                             }
@@ -304,8 +306,9 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                                 if let Some(start) = enter_sent.take() {
                                     sample(&mut switch_samples, start, 0);
                                 }
-                                saved = Some(input::position()?);
-                                input::center()?;
+                                let position = input::position()?;
+                                saved = Some(position);
+                                input::restore(desktop.center(position));
                                 let mut cap = input::capture().lock().unwrap();
                                 let c = cap.as_mut().unwrap();
                                 if c.mode != Mode::Pending {
@@ -331,7 +334,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                                 }
                                 c.mode = Mode::Local;
                                 drop(cap);
-                                input::place(side, y)?;
+                                input::restore(desktop.entry(side, y));
                                 saved = None;
                                 phase("local", "已连接 · 正在控制本机");
                             }

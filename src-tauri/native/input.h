@@ -4,6 +4,12 @@
    Return 1 to suppress local dispatch. */
 enum { KM_MOVE = 1, KM_KEY, KM_BUTTON, KM_WHEEL, KM_EDGE, KM_ESCAPE, KM_ERROR };
 int km_event(int kind, int a, int b);
+void km_boundary(int side, int x, int y);
+typedef struct {
+  int left, top, right, bottom;
+} KmRect;
+typedef void (*KmAddScreen)(void *, KmRect);
+int km_screens(void *context, KmAddScreen add);
 int km_alive(void);
 void km_run(void);
 int km_permission(int controller);
