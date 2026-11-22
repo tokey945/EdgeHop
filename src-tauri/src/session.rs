@@ -1,0 +1,405 @@
+use crate::{
+    input::{self, Capture, Mode, Receiver, LIVE},
+    wire::{self, Msg, Result},
+};
+use serde::Serialize;
+use std::{
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    sync::{
+        atomic::Ordering,
+        mpsc::{self, TryRecvError},
+        Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const PORT: u16 = 47682;
+const POLL: Duration = Duration::from_millis(2);
+#[derive(Clone, Serialize)]
+pub struct Status {
+    phase: String,
+    detail: String,
+    code: String,
+    peer: String,
+    metrics: [String; 2],
+}
+struct State {
+    ui: Status,
+    socket: Option<TcpStream>,
+    confirmed: bool,
+    cancelled: bool,
+}
+fn state() -> &'static Mutex<State> {
+    static S: OnceLock<Mutex<State>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(State {
+            ui: Status {
+                phase: "idle".into(),
+                detail: "尚未连接".into(),
+                code: String::new(),
+                peer: String::new(),
+                metrics: Default::default(),
+            },
+            socket: None,
+            confirmed: false,
+            cancelled: false,
+        })
+    })
+}
+fn phase(p: &str, detail: &str) {
+    let mut s = state().lock().unwrap();
+    s.ui.phase = p.into();
+    s.ui.detail = detail.into();
+    s.ui.code.clear();
+}
+#[tauri::command]
+pub fn status() -> Status {
+    state().lock().unwrap().ui.clone()
+}
+#[tauri::command]
+pub fn confirm(code: String) -> Result<()> {
+    let mut s = state().lock().unwrap();
+    if s.ui.phase != "pairing" || s.ui.code != code || !live() {
+        return Err("配对请求已失效".into());
+    }
+    s.confirmed = true;
+    s.ui.phase = "waiting".into();
+    s.ui.detail = "已确认，等待对端".into();
+    s.ui.code.clear();
+    Ok(())
+}
+#[tauri::command]
+pub fn stop() {
+    let mut s = state().lock().unwrap();
+    s.cancelled = true;
+    LIVE.store(false, Ordering::Release);
+    if let Some(socket) = &s.socket {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+}
+fn live() -> bool {
+    LIVE.load(Ordering::Acquire)
+}
+fn lan(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local() || ip.is_loopback()
+}
+#[tauri::command]
+pub fn start(role: String, address: String, side: String) -> Result<()> {
+    let controller = match role.as_str() {
+        "controller" => true,
+        "receiver" => false,
+        _ => return Err("无效的设备角色".into()),
+    };
+    let ip = if controller {
+        address
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| lan(*ip))
+            .ok_or("请输入局域网 IPv4 地址")?
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let side = match side.as_str() {
+        "left" => -1,
+        "right" => 1,
+        _ => return Err("屏幕位置无效".into()),
+    };
+    {
+        let mut s = state().lock().unwrap();
+        if s.ui.phase != "idle" {
+            return Err("已有连接任务".into());
+        }
+        s.ui.phase = "starting".into();
+        s.ui.detail = "正在检查系统权限…".into();
+        s.ui.peer.clear();
+        s.ui.metrics = Default::default();
+        s.confirmed = false;
+        s.cancelled = false;
+        LIVE.store(true, Ordering::Release);
+    }
+    thread::spawn(move || {
+        let result = run(controller, ip, side);
+        LIVE.store(false, Ordering::Release);
+        let mut s = state().lock().unwrap();
+        s.socket.take();
+        s.ui.phase = "idle".into();
+        s.ui.peer.clear();
+        s.ui.code.clear();
+        s.ui.detail = match result {
+            Err(e) if !s.cancelled => format!("连接已结束 · {e}"),
+            _ => "共享已停止，本机控制已恢复".into(),
+        };
+    });
+    Ok(())
+}
+fn connect(controller: bool, ip: Ipv4Addr) -> Result<TcpStream> {
+    if controller {
+        phase("connecting", "正在连接接收端…");
+        TcpStream::connect_timeout(
+            &SocketAddr::new(IpAddr::V4(ip), PORT),
+            Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).map_err(|e| e.to_string())?;
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let local = (|| {
+            let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+            sock.connect("192.0.2.1:9").ok()?;
+            Some(sock.local_addr().ok()?.ip())
+        })();
+        phase(
+            "listening",
+            &format!(
+                "等待主控连接 · {}",
+                local
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "查看系统网络设置获取 IPv4".into())
+            ),
+        );
+        while live() {
+            match l.accept() {
+                Ok((s, SocketAddr::V4(a))) if lan(*a.ip()) => return Ok(s),
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50))
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("已停止".into())
+    }
+}
+fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
+    input::bounds()?;
+    if unsafe { input::km_permission(controller as i32) } == 0 {
+        return Err(
+            "请在系统设置的隐私与安全性中允许辅助功能；主控还需输入监控，然后重新打开应用".into(),
+        );
+    }
+    let mut socket = connect(controller, ip)?;
+    socket.set_nodelay(true).map_err(|e| e.to_string())?;
+    let clone = || socket.try_clone().map_err(|e| e.to_string());
+    {
+        let mut s = state().lock().unwrap();
+        if !live() {
+            return Ok(());
+        }
+        s.socket = Some(clone()?);
+        s.ui.peer = socket.peer_addr().map_err(|e| e.to_string())?.to_string();
+    }
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_write_timeout(Some(Duration::from_millis(600)))
+        .map_err(|e| e.to_string())?;
+    let (code, cipher) = wire::handshake(&mut socket, controller)?;
+    {
+        let mut s = state().lock().unwrap();
+        s.ui.phase = "pairing".into();
+        s.ui.detail = "等待双方核对配对码".into();
+        s.ui.code = code;
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+    while live() && !state().lock().unwrap().confirmed {
+        match socket.peek(&mut [0; 1]) {
+            Ok(0) => return Err("对端取消配对".into()),
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.to_string()),
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err("配对超时".into());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    if !live() {
+        return Ok(());
+    }
+    socket.set_nonblocking(false).map_err(|e| e.to_string())?;
+    wire::send(&mut socket, &cipher, &Msg::Accept)?;
+    socket
+        .set_read_timeout(Some(
+            deadline.saturating_duration_since(Instant::now()).max(POLL),
+        ))
+        .map_err(|e| e.to_string())?;
+    if wire::recv(&mut socket, &cipher)? != Msg::Accept {
+        return Err("对端未确认配对".into());
+    }
+    socket
+        .set_read_timeout(Some(Duration::from_millis(1400)))
+        .map_err(|e| e.to_string())?;
+    let mut read = socket.try_clone().map_err(|e| e.to_string())?;
+    let (net_tx, net_rx) = mpsc::sync_channel(1024);
+    let reader_cipher = cipher.clone();
+    let reader = thread::spawn(move || {
+        while let Ok(msg) = wire::recv(&mut read, &reader_cipher) {
+            if net_tx.try_send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    let (out, events) = mpsc::sync_channel(2048);
+    let hook = if controller {
+        *input::capture().lock().unwrap() = Some(Capture::new(side, out));
+        Some(thread::spawn(|| unsafe { input::km_run() }))
+    } else {
+        None
+    };
+    phase(
+        "local",
+        if controller {
+            "已连接 · 正在控制本机"
+        } else {
+            "已连接 · 等待主控跨屏"
+        },
+    );
+    let mut receiver = None;
+    let mut saved = None;
+    let mut enter_sent = None;
+    let mut probe_sent = None;
+    let mut input_samples = std::collections::VecDeque::new();
+    let mut switch_samples = std::collections::VecDeque::new();
+    let result = (|| {
+        let mut pulse = Instant::now();
+        let mut seen = Instant::now();
+        let mut perm = Instant::now();
+        while live() {
+            if seen.elapsed() > Duration::from_millis(1500) {
+                return Err("心跳超时".into());
+            }
+            if perm.elapsed() >= Duration::from_secs(1) {
+                if unsafe { km_granted(controller as i32) } == 0 {
+                    return Err("系统输入权限已撤销".into());
+                }
+                input::bounds()?;
+                perm = Instant::now();
+            }
+            if pulse.elapsed() >= Duration::from_millis(300) {
+                wire::send(&mut socket, &cipher, &Msg::Pulse)?;
+                pulse = Instant::now();
+            }
+            for _ in 0..128 {
+                match net_rx.try_recv() {
+                    Ok(m) => {
+                        seen = Instant::now();
+                        match m {
+                            Msg::Pulse => {}
+                            Msg::Probe if !controller => {
+                                wire::send(&mut socket, &cipher, &Msg::ProbeAck)?
+                            }
+                            Msg::ProbeAck if controller => {
+                                if let Some(start) = probe_sent.take() {
+                                    sample(&mut input_samples, start, 1);
+                                }
+                            }
+                            Msg::Enter(s, y) if !controller && receiver.is_none() => {
+                                receiver = Some(Receiver::enter(s, y)?);
+                                wire::send(&mut socket, &cipher, &Msg::Ready)?;
+                                phase("remote", "正在接收对端键鼠");
+                            }
+                            Msg::Ready if controller => {
+                                if let Some(start) = enter_sent.take() {
+                                    sample(&mut switch_samples, start, 0);
+                                }
+                                saved = Some(input::position()?);
+                                input::center()?;
+                                let mut cap = input::capture().lock().unwrap();
+                                let c = cap.as_mut().unwrap();
+                                if c.mode != Mode::Pending {
+                                    return Err("切换顺序无效".into());
+                                }
+                                c.mode = Mode::Remote;
+                                phase("remote", "正在控制接收端");
+                            }
+                            Msg::Input(k, a, b) if !controller => {
+                                if let Some(r) = &mut receiver {
+                                    if let Some(y) = r.apply(k, a, b)? {
+                                        receiver = None;
+                                        wire::send(&mut socket, &cipher, &Msg::Back(y))?;
+                                        phase("local", "已连接 · 等待主控跨屏");
+                                    }
+                                }
+                            }
+                            Msg::Back(y) if controller => {
+                                let mut cap = input::capture().lock().unwrap();
+                                let c = cap.as_mut().unwrap();
+                                if c.mode != Mode::Remote {
+                                    return Err("返回顺序无效".into());
+                                }
+                                c.mode = Mode::Local;
+                                drop(cap);
+                                input::place(side, y)?;
+                                saved = None;
+                                phase("local", "已连接 · 正在控制本机");
+                            }
+                            _ => return Err("会话消息无效".into()),
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return Err("对端断开或连接超时".into()),
+                }
+            }
+            let mut input_start = None;
+            for _ in 0..128 {
+                if !live() {
+                    break;
+                }
+                match events.try_recv() {
+                    Ok(m) => {
+                        if matches!(m, Msg::Enter(..)) {
+                            enter_sent = Some(Instant::now());
+                        }
+                        if matches!(m, Msg::Input(..)) && input_start.is_none() {
+                            input_start = Some(Instant::now());
+                        }
+                        wire::send(&mut socket, &cipher, &m)?;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if probe_sent.is_none() && input_start.is_some() {
+                wire::send(&mut socket, &cipher, &Msg::Probe)?;
+                probe_sent = input_start;
+            }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    })();
+    let _ = socket.shutdown(Shutdown::Both);
+    drop(receiver);
+    *input::capture().lock().unwrap() = None;
+    if let Some(p) = saved {
+        input::restore(p)
+    }
+    LIVE.store(false, Ordering::Release);
+    if let Some(hook) = hook {
+        let _ = hook.join();
+    }
+    let _ = reader.join();
+    result
+}
+pub fn busy() -> bool {
+    state().lock().unwrap().ui.phase != "idle"
+}
+fn sample(samples: &mut std::collections::VecDeque<u64>, start: Instant, index: usize) {
+    if samples.len() == 256 {
+        samples.pop_front();
+    }
+    samples.push_back(start.elapsed().as_micros() as u64);
+    let mut sorted: Vec<_> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let ms = |pct: usize| sorted[(sorted.len() * pct).div_ceil(100) - 1] as f64 / 1000.0;
+    state().lock().unwrap().ui.metrics[index] = format!(
+        "{} · 最近 {} 次 · P50 {:.1} ms / P95 {:.1} ms",
+        ["跨屏请求往返", "输入批次往返"][index],
+        sorted.len(),
+        ms(50),
+        ms(95)
+    );
+}
+extern "C" {
+    fn km_granted(controller: i32) -> i32;
+}

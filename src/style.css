@@ -1,0 +1,126 @@
+:root {
+  font:
+    15px "Segoe UI",
+    "PingFang SC",
+    sans-serif;
+  color: #18181b;
+  background: #fafafa;
+}
+* {
+  box-sizing: border-box;
+}
+main {
+  max-width: 720px;
+  margin: auto;
+  padding: 24px 32px;
+}
+header,
+.choices {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+header {
+  border-bottom: 1px solid #e4e4e7;
+  padding-bottom: 18px;
+}
+.logo {
+  background: #193f34;
+  color: white;
+  border-radius: 8px;
+  padding: 4px 9px;
+  font-weight: 700;
+}
+.tag,
+footer,
+small,
+.intro {
+  color: #52525b;
+}
+h1 {
+  font-size: 28px;
+  margin: 24px 0 4px;
+}
+h2 {
+  font-size: 16px;
+  margin: 0 0 12px;
+}
+.intro {
+  margin: 0 0 18px;
+}
+section {
+  background: white;
+  border: 1px solid #dedee2;
+  border-radius: 12px;
+  padding: 18px 20px;
+  margin: 12px 0;
+}
+fieldset {
+  padding: 0;
+  border: 0;
+  margin: 0 0 12px;
+}
+.field {
+  display: grid;
+  grid-template-columns: 155px 1fr;
+  align-items: center;
+  margin-top: 12px;
+}
+.choices {
+  gap: 24px;
+}
+.choices input {
+  accent-color: #245846;
+}
+input:not([type="radio"]),
+select,
+button {
+  border: 1px solid #d4d4d8;
+  border-radius: 6px;
+  background: white;
+  font: inherit;
+  padding: 7px 10px;
+  min-width: 0;
+}
+button {
+  background: #193f34;
+  color: white;
+  border-color: #193f34;
+  cursor: pointer;
+  margin: 4px 8px 0 0;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.secondary {
+  background: white;
+  color: #18181b;
+  border-color: #d4d4d8;
+}
+output,
+small {
+  display: block;
+}
+output {
+  font: 600 21px monospace;
+  letter-spacing: 2px;
+  margin: 12px 0;
+}
+footer {
+  font-size: 13px;
+  line-height: 1.6;
+}
+kbd {
+  background: white;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+[role="alert"] {
+  color: #a21c34;
+}
+:focus-visible {
+  outline: 3px solid #48a482;
+  outline-offset: 2px;
+}
