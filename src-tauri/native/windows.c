@@ -168,3 +168,4 @@ int km_inject(int kind, int a, int b) {
   }
   return SendInput(1, &in, sizeof(in)) == 1;
 }
+unsigned long long km_clip_version(void) { return GetClipboardSequenceNumber(); }

@@ -22,6 +22,10 @@ pub struct Status {
     detail: String,
     code: String,
     peer: String,
+    local_name: String,
+    peer_name: String,
+    local_platform: &'static str,
+    peer_platform: String,
     metrics: [String; 2],
 }
 struct State {
@@ -29,6 +33,26 @@ struct State {
     socket: Option<TcpStream>,
     confirmed: bool,
     cancelled: bool,
+}
+fn clean_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect()
+}
+fn computer_name() -> String {
+    #[cfg(target_os = "windows")]
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    clean_name(&name)
 }
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
@@ -39,6 +63,10 @@ fn state() -> &'static Mutex<State> {
                 detail: "尚未连接".into(),
                 code: String::new(),
                 peer: String::new(),
+                local_name: computer_name(),
+                peer_name: String::new(),
+                local_platform: std::env::consts::OS,
+                peer_platform: String::new(),
                 metrics: Default::default(),
             },
             socket: None,
@@ -85,7 +113,7 @@ fn lan(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || ip.is_loopback()
 }
 #[tauri::command]
-pub fn start(role: String, address: String, side: String) -> Result<()> {
+pub fn start(app: tauri::AppHandle, role: String, address: String, side: String) -> Result<()> {
     let controller = match role.as_str() {
         "controller" => true,
         "receiver" => false,
@@ -113,18 +141,24 @@ pub fn start(role: String, address: String, side: String) -> Result<()> {
         s.ui.phase = "starting".into();
         s.ui.detail = "正在检查系统权限…".into();
         s.ui.peer.clear();
+        s.ui.peer_platform.clear();
+        s.ui.peer_name.clear();
         s.ui.metrics = Default::default();
         s.confirmed = false;
         s.cancelled = false;
         LIVE.store(true, Ordering::Release);
     }
+    use tauri::Manager;
+    let downloads = app.path().download_dir().ok();
     thread::spawn(move || {
-        let result = run(controller, ip, side);
+        let result = run(controller, ip, side, downloads);
         LIVE.store(false, Ordering::Release);
         let mut s = state().lock().unwrap();
         s.socket.take();
         s.ui.phase = "idle".into();
         s.ui.peer.clear();
+        s.ui.peer_platform.clear();
+        s.ui.peer_name.clear();
         s.ui.code.clear();
         s.ui.detail = match result {
             Err(e) if !s.cancelled => format!("连接已结束 · {e}"),
@@ -171,7 +205,12 @@ fn connect(controller: bool, ip: Ipv4Addr) -> Result<TcpStream> {
         Err("已停止".into())
     }
 }
-fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
+fn run(
+    controller: bool,
+    ip: Ipv4Addr,
+    side: i32,
+    downloads: Option<std::path::PathBuf>,
+) -> Result<()> {
     let desktop = crate::desktop::Desktop::read()?;
     if unsafe { input::km_permission(controller as i32) } == 0 {
         return Err(
@@ -195,9 +234,11 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     socket
         .set_write_timeout(Some(Duration::from_millis(600)))
         .map_err(|e| e.to_string())?;
-    let (code, cipher) = wire::handshake(&mut socket, controller)?;
+    let (code, cipher, platform, names_supported, images_supported) =
+        wire::handshake(&mut socket, controller)?;
     {
         let mut s = state().lock().unwrap();
+        s.ui.peer_platform = platform;
         s.ui.phase = "pairing".into();
         s.ui.detail = "等待双方核对配对码".into();
         s.ui.code = code;
@@ -228,6 +269,14 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     if wire::recv(&mut socket, &cipher)? != Msg::Accept {
         return Err("对端未确认配对".into());
     }
+    if names_supported {
+        let name = state().lock().unwrap().ui.local_name.clone();
+        wire::send(&mut socket, &cipher, &Msg::DeviceName(name))?;
+        let Msg::DeviceName(name) = wire::recv(&mut socket, &cipher)? else {
+            return Err("设备名称交换失败".into());
+        };
+        state().lock().unwrap().ui.peer_name = clean_name(&name);
+    }
     socket
         .set_read_timeout(Some(Duration::from_millis(1400)))
         .map_err(|e| e.to_string())?;
@@ -236,14 +285,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     let reader_cipher = cipher.clone();
     let worker = thread::current();
     let reader = thread::spawn(move || {
-        while let Ok(msg) = wire::recv(&mut read, &reader_cipher) {
-            if net_tx.try_send(msg).is_err() {
-                break;
-            }
-            worker.unpark();
-        }
-        drop(net_tx);
-        worker.unpark();
+        pump_messages(|| wire::recv(&mut read, &reader_cipher), net_tx, worker);
     });
     let (out, events) = mpsc::sync_channel(2048);
     let hook = if controller {
@@ -252,6 +294,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     } else {
         None
     };
+    let mut sharing = crate::sharing::Session::new(downloads, images_supported);
     phase(
         "local",
         if controller {
@@ -296,6 +339,18 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                         seen = Instant::now();
                         match m {
                             Msg::Pulse => {}
+                            msg @ (Msg::ImageStart(..)
+                            | Msg::ImageChunk(_)
+                            | Msg::Clipboard(_)
+                            | Msg::FileStart(..)
+                            | Msg::FileChunk(..)
+                            | Msg::FileEnd(_)
+                            | Msg::FileAbort(_)
+                            | Msg::FileResult(..)) => {
+                                if let Some(reply) = sharing.receive(msg)? {
+                                    wire::send(&mut socket, &cipher, &reply)?;
+                                }
+                            }
                             Msg::Probe if !controller => {
                                 if let Some(r) = receiver.as_mut() {
                                     r.flush_motion()?;
@@ -384,6 +439,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
                 probe_sent = input_start;
                 next_probe = Instant::now() + Duration::from_millis(100);
             }
+            sharing.tick(|msg| wire::send(&mut socket, &cipher, msg))?;
             if drained_net < 128 && drained_local < 128 {
                 // Both producers wake us after enqueueing. A wake before park is retained.
                 thread::park_timeout(Duration::from_millis(30));
@@ -392,6 +448,7 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
         Ok(())
     })();
     let _ = socket.shutdown(Shutdown::Both);
+    drop(net_rx); // Release a reader blocked on a full queue before joining it.
     drop(receiver);
     *input::capture().lock().unwrap() = None;
     if let Some(p) = saved {
@@ -403,6 +460,20 @@ fn run(controller: bool, ip: Ipv4Addr, side: i32) -> Result<()> {
     }
     let _ = reader.join();
     result
+}
+fn pump_messages(
+    mut next: impl FnMut() -> Result<Msg>,
+    tx: mpsc::SyncSender<Msg>,
+    worker: thread::Thread,
+) {
+    while let Ok(msg) = next() {
+        if tx.send(msg).is_err() {
+            break;
+        }
+        worker.unpark();
+    }
+    drop(tx);
+    worker.unpark();
 }
 pub fn busy() -> bool {
     state().lock().unwrap().ui.phase != "idle"
@@ -425,4 +496,33 @@ fn sample(samples: &mut std::collections::VecDeque<u64>, start: Instant, index: 
 }
 extern "C" {
     fn km_granted(controller: i32) -> i32;
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn slow_consumer_preserves_order_and_shutdown_releases_reader() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (entered, signal) = mpsc::channel();
+        let worker = thread::current();
+        let reader = thread::spawn(move || {
+            let mut n = 0;
+            pump_messages(
+                || {
+                    n += 1;
+                    entered.send(n).unwrap();
+                    Ok(Msg::Back(n))
+                },
+                tx,
+                worker,
+            );
+        });
+        assert_eq!(signal.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(signal.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        assert_eq!(rx.recv().unwrap(), Msg::Back(1));
+        assert_eq!(rx.recv().unwrap(), Msg::Back(2));
+        drop(rx);
+        reader.join().unwrap();
+    }
 }

@@ -9,6 +9,11 @@ fn main() {
     println!("cargo:rerun-if-changed=native/input.h");
     cc::Build::new().file(file).compile("km_input");
     if os == "macos" {
+        cc::Build::new()
+            .file("native/clipboard.m")
+            .compile("km_clipboard");
+        println!("cargo:rerun-if-changed=native/clipboard.m");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     } else {

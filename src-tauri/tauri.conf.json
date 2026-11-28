@@ -1,5 +1,5 @@
 {
-  "productName": "KMShare",
+  "productName": "EdgeHop",
   "version": "0.1.0",
   "identifier": "dev.kmshare.desktop",
   "build": {
@@ -11,7 +11,8 @@
   "app": {
     "windows": [
       {
-        "title": "KMShare",
+        "title": "EdgeHop",
+        "dragDropEnabled": false,
         "width": 1040,
         "height": 790,
         "minWidth": 520,

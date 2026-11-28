@@ -12,6 +12,15 @@ pub type Cipher = Arc<Mutex<TransportState>>;
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum Msg {
     Accept,
+    DeviceName(String),
+    Clipboard(String),
+    ImageStart(u32, u32),
+    ImageChunk(String),
+    FileStart(u64, String, u64),
+    FileChunk(u64, String),
+    FileEnd(u64),
+    FileAbort(u64),
+    FileResult(u64, String),
     Enter(i32, i32),
     Ready,
     Input(i32, i32, i32),
@@ -25,7 +34,7 @@ fn frame_read(s: &mut TcpStream) -> Result<Vec<u8>> {
     let mut len = [0; 2];
     s.read_exact(&mut len).map_err(|e| e.to_string())?;
     let n = u16::from_be_bytes(len) as usize;
-    if n == 0 || n > 1024 {
+    if n == 0 || n > 60000 {
         return Err("无效的数据帧".into());
     }
     let mut data = vec![0; n];
@@ -38,7 +47,10 @@ fn frame_write(s: &mut TcpStream, data: &[u8]) -> Result<()> {
     bytes.extend_from_slice(data);
     s.write_all(&bytes).map_err(|e| e.to_string())
 }
-pub fn handshake(s: &mut TcpStream, controller: bool) -> Result<(String, Cipher)> {
+pub fn handshake(
+    s: &mut TcpStream,
+    controller: bool,
+) -> Result<(String, Cipher, String, bool, bool)> {
     // macOS can pass the listener's O_NONBLOCK flag to an accepted socket.
     s.set_nonblocking(false).map_err(|e| e.to_string())?;
     let err = |e: snow::Error| e.to_string();
@@ -46,7 +58,7 @@ pub fn handshake(s: &mut TcpStream, controller: bool) -> Result<(String, Cipher)
     let keys = builder.generate_keypair().map_err(err)?;
     let b = builder
         .local_private_key(&keys.private)
-        .prologue(b"kmshare prototype v1");
+        .prologue(b"edgehop session v2");
     let mut h = if controller {
         b.build_initiator()
     } else {
@@ -54,12 +66,41 @@ pub fn handshake(s: &mut TcpStream, controller: bool) -> Result<(String, Cipher)
     }
     .map_err(err)?;
     let mut buf = [0; 1024];
+    let mut platform = String::new();
+    let mut names_supported = false;
+    let mut images_supported = false;
+    let image_caps = format!("{}+image+name", std::env::consts::OS);
+    let extended = format!("{}+name", std::env::consts::OS);
     for turn in 0..3 {
         if (turn % 2 == 0) == controller {
-            let n = h.write_message(&[], &mut buf).map_err(err)?;
+            let info = if turn == 0 {
+                b"name-v1+image".as_slice()
+            } else if images_supported {
+                image_caps.as_bytes()
+            } else if names_supported {
+                extended.as_bytes()
+            } else {
+                std::env::consts::OS.as_bytes()
+            };
+            let n = h.write_message(info, &mut buf).map_err(err)?;
             frame_write(s, &buf[..n])?;
         } else {
-            h.read_message(&frame_read(s)?, &mut buf).map_err(err)?;
+            let n = h.read_message(&frame_read(s)?, &mut buf).map_err(err)?;
+            if turn == 0 {
+                images_supported = &buf[..n] == b"name-v1+image";
+                names_supported = images_supported || &buf[..n] == b"name-v1";
+            } else {
+                let raw = &buf[..n];
+                names_supported = raw.ends_with(b"+name");
+                let os = raw.strip_suffix(b"+name").unwrap_or(raw);
+                images_supported = os.ends_with(b"+image");
+                platform = match os.strip_suffix(b"+image").unwrap_or(os) {
+                    b"windows" => "windows",
+                    b"macos" => "macos",
+                    _ => "",
+                }
+                .into();
+            }
         }
     }
     let digest = Sha256::digest(h.get_handshake_hash());
@@ -71,11 +112,14 @@ pub fn handshake(s: &mut TcpStream, controller: bool) -> Result<(String, Cipher)
     Ok((
         code,
         Arc::new(Mutex::new(h.into_transport_mode().map_err(err)?)),
+        platform,
+        names_supported,
+        images_supported,
     ))
 }
 pub fn send(s: &mut TcpStream, c: &Cipher, msg: &Msg) -> Result<()> {
     let data = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
-    let mut out = [0; 1024];
+    let mut out = vec![0; data.len() + 16];
     let n = c
         .lock()
         .unwrap()
@@ -85,7 +129,7 @@ pub fn send(s: &mut TcpStream, c: &Cipher, msg: &Msg) -> Result<()> {
 }
 pub fn recv(s: &mut TcpStream, c: &Cipher) -> Result<Msg> {
     let data = frame_read(s)?;
-    let mut out = [0; 1024];
+    let mut out = vec![0; data.len()];
     let n = c
         .lock()
         .unwrap()
@@ -105,16 +149,26 @@ mod tests {
             let mut s = l.accept().unwrap().0;
             s.set_nonblocking(true).unwrap();
             accepted.send(()).unwrap();
-            let (code, c) = handshake(&mut s, false).unwrap();
+            let (code, c, platform, names, images) = handshake(&mut s, false).unwrap();
+            assert!(names && images);
+            assert_eq!(platform, std::env::consts::OS);
             assert_eq!(recv(&mut s, &c).unwrap(), Msg::Enter(1, 5000));
             send(&mut s, &c, &Msg::Ready).unwrap();
+            let msg = recv(&mut s, &c).unwrap();
+            assert!(matches!(&msg,Msg::Clipboard(t) if t.len()==55000));
+            send(&mut s, &c, &msg).unwrap();
             code
         });
         let mut s = TcpStream::connect(addr).unwrap();
         ready.recv().unwrap();
-        let (code, c) = handshake(&mut s, true).unwrap();
+        let (code, c, platform, names, images) = handshake(&mut s, true).unwrap();
+        assert!(names && images);
+        assert_eq!(platform, std::env::consts::OS);
         send(&mut s, &c, &Msg::Enter(1, 5000)).unwrap();
         assert_eq!(recv(&mut s, &c).unwrap(), Msg::Ready);
+        let text = Msg::Clipboard("a".repeat(55000));
+        send(&mut s, &c, &text).unwrap();
+        assert_eq!(recv(&mut s, &c).unwrap(), text);
         assert_eq!(code, peer.join().unwrap());
     }
 }

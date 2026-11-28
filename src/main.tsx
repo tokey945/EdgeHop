@@ -1,22 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   Activity,
   ArrowLeftRight,
   Cable,
   Check,
-  ChevronRight,
+
   CircleHelp,
-  Command,
-  Laptop,
+  Sun, Moon, MonitorCog,
+
   LayoutGrid,
   Monitor,
   MousePointer2,
   Network,
   Palette,
-  PanelLeftClose,
-  PanelLeftOpen,
+
+
   Plug,
   Radio,
   Unplug,
@@ -24,12 +24,17 @@ import {
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import "./style.css";
+import { TransferCenter } from "./transfer-center";
 
 type Status = {
   phase: string;
   detail: string;
   code: string;
   peer: string;
+  local_name: string;
+  peer_name: string;
+  local_platform: string;
+  peer_platform: string;
   metrics: string[];
 };
 const idle: Status = {
@@ -37,10 +42,14 @@ const idle: Status = {
   detail: "尚未连接",
   code: "",
   peer: "",
+  local_name: isTauri() ? "" : "Studio-PC（预览示例）",
+  peer_name: "",
+  local_platform: "",
+  peer_platform: "",
   metrics: [],
 };
 const colors = [
-  ["blue", "靛蓝", "#4f56cc"],
+  ["blue", "靛蓝", "#395be7"],
   ["jade", "松绿", "#157360"],
   ["plum", "梅紫", "#8347a0"],
   ["amber", "琥珀", "#a05112"],
@@ -63,12 +72,26 @@ function App() {
   const [status, setStatus] = useState(idle),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const [pollError, setPollError] = useState("");
   const [role, setRole] = useState("controller"),
     [side, setSide] = useState("right"),
     [ip, setIP] = useState(() => remembered("km-ip", ""));
   const [page, setPage] = useState("workspace"),
-    [compact, setCompact] = useState(false),
-    [color, setColor] = useState(() => remembered("km-color", "blue"));
+    [selected, setSelected] = useState("local"),
+    [appearance, setAppearance] = useState(() => remembered("edgehop-appearance", "system")),
+    [color, setColor] = useState(() => {
+      const saved = remembered("km-color", "blue");
+      return colors.some(([id]) => id === saved) ? saved : "blue";
+    });
+  const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
+  useEffect(() => {
+    const media = matchMedia("(prefers-color-scheme: dark)");
+    const update = () => setSystemDark(media.matches);
+    media.addEventListener("change", update);
+    update();
+    return () => media.removeEventListener("change", update);
+  }, []);
+  const dark = appearance === "dark" || (appearance === "system" && systemDark);
   const active = status.phase !== "idle",
     connected = ["local", "remote"].includes(status.phase),
     controller = role === "controller";
@@ -78,14 +101,14 @@ function App() {
     async function poll() {
       try {
         const s = await invoke<Status>("status");
-        if (!ended) setStatus(s);
+        if (!ended) {setStatus(s);setPollError("");}
       } catch {
-        if (!ended) setError("无法读取桌面服务状态");
+        if (!ended) setPollError("无法读取桌面服务状态");
       } finally {
         if (!ended) timer = setTimeout(poll, 300);
       }
     }
-    void poll();
+    if(isTauri())void poll();
     return () => {
       ended = true;
       clearTimeout(timer);
@@ -107,46 +130,42 @@ function App() {
     remember("km-ip", ip.trim());
     void run("start", { role, side, address: ip.trim() });
   };
-  const heading = page === "workspace" ? "设备工作台" : "连接诊断";
+  useLayoutEffect(() => {document.querySelector("main")?.scrollTo(0,0);},[page,selected]);
+  const platformName = (os:string) => os === "windows" ? "Windows" : os === "macos" ? "Mac" : "";
+  const localName = "本机 " + platformName(status.local_platform);
+  const targetLocal = controller === (status.phase === "local");
+  const selectedLocal = selected === "local";
+  const peerName = platformName(status.peer_platform) || "对端设备";
+  const platform = selectedLocal ? status.local_platform : status.peer_platform;
+  const deviceName = selectedLocal ? localName : peerName;
+  function pickDevice(id: string) {
+    setSelected(id);
+    setPage("workspace");
+  }
   const nav = (id: string, label: string, Icon: typeof Activity) => (
-    <button
-      title={label}
-      aria-current={page === id ? "page" : undefined}
-      onClick={() => setPage(id)}
-    >
-      <Icon size={17} />
-      <span>{label}</span>
+    <button title={label} aria-current={page === id ? "page" : undefined} onClick={() => setPage(id)}>
+      <Icon size={17} /><span>{label}</span>
     </button>
   );
-  const device = (local: boolean) => (
-    <div className={"device " + (local ? "host" : "peer")}>
-      <div className="glass">{local ? <Monitor /> : <Laptop />}</div>
-      <strong>{local ? "本机" : "对端设备"}</strong>
-      <small>
-        {local
-          ? controller
-            ? "主控端"
-            : "接收端"
-          : connected
-            ? "已连接"
-            : "连接目标"}
-      </small>
-    </div>
-  );
   return (
-    <div className={"shell " + (compact ? "compact" : "")} data-color={color}>
+    <div className="shell" data-color={color} data-dark={dark}>
       <aside>
-        <div className="brand">
-          <b>
-            <Command />
-          </b>
-          <strong>KMShare</strong>
-        </div>
+        <div className="brand"><img src="/edgehop.png" alt="" /><strong>EdgeHop</strong></div>
         <nav>
           {nav("workspace", "设备工作台", LayoutGrid)}
+          {nav("transfer", "传输中心", ArrowLeftRight)}
           {nav("diagnostics", "连接诊断", Activity)}
         </nav>
+        <section className="devices"><h2>我的设备</h2>
+          {["local","peer"].map(id => <button key={id} title={`${id === "local" ? localName : peerName} · ${connected ? "已连接" : "未连接"}`}
+            aria-description={connected ? "已连接" : "未连接"} aria-pressed={page === "workspace" && selected === id} onClick={() => pickDevice(id)}>
+            <i className="device-symbol" data-connected={connected} aria-hidden="true"><Monitor size={20}/></i><span>{id === "local" ? localName : peerName}<small className="device-name" title={id === "local" ? status.local_name : status.peer_name}>{id === "local" ? status.local_name || "设备名称暂不可用" : status.peer_name || (connected ? "对端未提供名称" : "连接后显示设备名")}</small><small>{id === "local" ? (controller ? "主控端" : "接收端") : connected ? "已连接" : "等待连接"}</small></span>
+          </button>)}
+        </section>
         <div className="theme">
+          <label>外观</label>
+          <div className="modes" role="group" aria-label="外观">{([["system","跟随系统",MonitorCog],["light","浅色",Sun],["dark","深色",Moon]] as const).map(([id,label,Icon]) =>
+            <button title={label} aria-label={label} aria-pressed={appearance === id} key={id} onClick={() => {setAppearance(id); remember("edgehop-appearance",id)}}><Icon size={15}/><span>{label}</span></button>)}</div>
           <label>
             <Palette size={15} />
             主题色
@@ -171,34 +190,16 @@ function App() {
         </div>
       </aside>
       <main>
-        <header>
-          <button
-            aria-label="切换侧栏"
-            title="切换侧栏"
-            onClick={() => setCompact(!compact)}
-          >
-            {compact ? (
-              <PanelLeftOpen size={17} />
-            ) : (
-              <PanelLeftClose size={17} />
-            )}
-          </button>
-          <i />
-          KMShare
-          <ChevronRight size={13} />
-          <strong>{heading}</strong>
-        </header>
         <article>
           <div className="title">
-            <h1>{heading}</h1>
-            <span className={"pill " + (connected ? "online" : "")}>
-              <em />
-              {connected ? "已连接" : active ? "连接中" : "未连接"}
-            </span>
+            <div><h1>{page === "workspace" ? deviceName : page === "transfer" ? "传输中心" : "连接诊断"}</h1>
+              <span className={"pill " + (connected ? "online" : "")}><em/>{connected ? "已连接" : active ? "连接中" : "未连接"}{page === "workspace" && connected && targetLocal === selectedLocal && " · 当前控制目标"}</span>
+            </div>
+            {active && <Button variant="outline" disabled={busy} onClick={() => run("stop")}><Unplug/>停止共享</Button>}
           </div>
-          {error && (
+          {(error || pollError) && (
             <div role="alert" className="notice">
-              {error}
+              {error || pollError}
             </div>
           )}
           {status.phase === "pairing" && (
@@ -221,38 +222,17 @@ function App() {
               </Button>
             </Card>
           )}
+          <TransferCenter connected={connected} visible={page === "transfer"} peer={status.peer}/>
           {page === "workspace" ? (
             <>
-              <Card className="layout">
-                <div className="bar">
-                  <h2>
-                    <Monitor />
-                    设备布局
-                  </h2>
-                  <small>设备位置示意</small>
+              <figure className="hero" aria-label="设备示意图">{platform === "windows" || platform === "macos" ? <img key={platform} className={platform} src={platform === "windows" ? "/windows.png" : "/notebook.png"} alt={platformName(platform)+" 设备示意图"} /> : <Monitor size={80} aria-label="设备平台未知"/>}</figure>
+              <section className="inspector-row"><h2><Monitor/>设备布局</h2>
+                <div className={"topology " + (controller && side === "left" ? "reverse" : "")}>
+                  <button aria-pressed={selectedLocal} onClick={()=>pickDevice("local")}>{localName}</button>
+                  <ArrowLeftRight key={status.phase} className={connected ? "handoff" : ""} size={18}/>
+                  <button aria-pressed={!selectedLocal} onClick={()=>pickDevice("peer")}>{peerName}</button>
                 </div>
-                <div
-                  className={
-                    "canvas " + (controller && side === "left" ? "reverse" : "")
-                  }
-                >
-                  {device(true)}
-                  <div className="bridge">
-                    <span />
-                    <ArrowLeftRight size={18} />
-                    <span />
-                  </div>
-                  {device(false)}
-                </div>
-                <div className="legend">
-                  <MousePointer2 size={14} />
-                  {controller
-                    ? "从本机桌面最" +
-                      (side === "right" ? "右" : "左") +
-                      "侧边缘移出，切换到对端"
-                    : "连接后由主控端的键鼠操作本机"}
-                </div>
-              </Card>
+              </section>
               <div className="lower">
                 <Card className="box">
                   <h2>
@@ -319,16 +299,6 @@ function App() {
                     {status.detail}
                   </p>
                   {status.peer && <code>{status.peer}</code>}
-                  {active && status.phase !== "pairing" && (
-                    <Button
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() => run("stop")}
-                    >
-                      <Unplug />
-                      停止共享
-                    </Button>
-                  )}
                   <div className="hint">
                     <CircleHelp size={16} />
                     <div>
@@ -342,7 +312,7 @@ function App() {
                 </Card>
               </div>
             </>
-          ) : (
+          ) : page === "diagnostics" && (
             <Card className="box">
               <h2>
                 <Activity />
