@@ -41,7 +41,7 @@ impl Desktop {
                 .iter()
                 .any(|r| r.right - r.left < 3 || r.bottom - r.top < 3)
         {
-            return Err("无法读取屏幕布局；Mac 接收或控制时需要一块活动屏幕".into());
+            return Err("无法读取屏幕布局，请检查显示器连接后重试".into());
         }
         rects.sort_by_key(|r| (r.top, r.left, r.bottom, r.right));
         rects.dedup();

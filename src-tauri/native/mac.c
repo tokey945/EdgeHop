@@ -44,21 +44,22 @@ int km_permission(int controller) {
   }
   return 1;
 }
-int km_bounds(int *w, int *h) {
-  uint32_t count = 0;
-  if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess || count != 1)
-    return 0;
-  CGRect r = CGDisplayBounds(CGMainDisplayID());
-  *w = (int)r.size.width;
-  *h = (int)r.size.height;
-  return *w > 2 && *h > 2;
-}
 int km_screens(void *context, KmAddScreen add) {
-  int w, h;
-  if (!km_bounds(&w, &h))
+  uint32_t count = 0, actual = 0;
+  if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess || !count)
     return 0;
-  add(context, (KmRect){0, 0, w, h});
-  return 1;
+  CGDirectDisplayID *ids = calloc(count, sizeof(*ids));
+  if (!ids) return 0;
+  CGError status = CGGetActiveDisplayList(count, ids, &actual);
+  if (status == kCGErrorSuccess) {
+    for (uint32_t i = 0; i < actual; ++i) {
+      CGRect r = CGDisplayBounds(ids[i]);
+      add(context, (KmRect){(int)CGRectGetMinX(r), (int)CGRectGetMinY(r),
+                            (int)CGRectGetMaxX(r), (int)CGRectGetMaxY(r)});
+    }
+  }
+  free(ids);
+  return status == kCGErrorSuccess && actual > 0;
 }
 int km_position(int *x, int *y) {
   CGEventRef e = CGEventCreate(NULL);
@@ -108,10 +109,7 @@ static CGEventRef capture(CGEventTapProxy proxy, CGEventType t, CGEventRef e,
           (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
            kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand))) {
       CGPoint p = CGEventGetLocation(e);
-      CGRect r = CGDisplayBounds(CGMainDisplayID());
-      if ((p.x <= 0 && dx < 0) || (p.x >= r.size.width - 1 && dx > 0))
-        km_event(KM_EDGE, dx > 0 ? 1 : -1,
-                 (int)(10000 * p.y / (r.size.height - 1)));
+      km_boundary(dx > 0 ? 1 : -1, (int)floor(p.x), (int)floor(p.y));
     }
   } else {
     int button =
