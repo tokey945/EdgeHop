@@ -12,8 +12,8 @@
     "windows": [
       {
         "title": "KMShare",
-        "width": 720,
-        "height": 620,
+        "width": 1040,
+        "height": 790,
         "minWidth": 520,
         "minHeight": 530
       }
