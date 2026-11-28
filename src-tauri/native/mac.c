@@ -44,6 +44,13 @@ int km_permission(int controller) {
   }
   return 1;
 }
+// Logical points per millimetre. Diagonals also work for rotated displays.
+static double density(CGDirectDisplayID id) {
+  CGSize mm = CGDisplayScreenSize(id);
+  CGSize points = CGDisplayBounds(id).size;
+  if (mm.width <= 0 || mm.height <= 0) return 0;
+  return hypot(points.width, points.height) / hypot(mm.width, mm.height);
+}
 int km_screens(void *context, KmAddScreen add) {
   uint32_t count = 0, actual = 0;
   if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess || !count)
@@ -52,10 +59,16 @@ int km_screens(void *context, KmAddScreen add) {
   if (!ids) return 0;
   CGError status = CGGetActiveDisplayList(count, ids, &actual);
   if (status == kCGErrorSuccess) {
+    CGDirectDisplayID reference = CGMainDisplayID();
+    for (uint32_t i = 0; i < actual; ++i)
+      if (CGDisplayIsBuiltin(ids[i])) { reference = ids[i]; break; }
+    double baseline = density(reference);
     for (uint32_t i = 0; i < actual; ++i) {
+      double gain = baseline > 0 ? density(ids[i]) / baseline : 1;
+      if (!isfinite(gain) || gain < 0.2 || gain > 5) gain = 1;
       CGRect r = CGDisplayBounds(ids[i]);
       add(context, (KmRect){(int)CGRectGetMinX(r), (int)CGRectGetMinY(r),
-                            (int)CGRectGetMaxX(r), (int)CGRectGetMaxY(r)});
+                            (int)CGRectGetMaxX(r), (int)CGRectGetMaxY(r), (int)lround(gain * 1000000)});
     }
   }
   free(ids);

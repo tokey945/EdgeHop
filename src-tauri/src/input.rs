@@ -130,6 +130,7 @@ pub struct Receiver {
     y: i32,
     desktop: Desktop,
     motion_pending: bool,
+    remainder: [i64; 2],
 }
 impl Receiver {
     pub fn enter(desktop: Desktop, side: i32, y: i32) -> Result<Self> {
@@ -145,6 +146,7 @@ impl Receiver {
             y,
             desktop,
             motion_pending: false,
+            remainder: [0; 2],
         })
     }
     pub fn flush_motion(&mut self) -> Result<()> {
@@ -158,7 +160,10 @@ impl Receiver {
     }
     pub fn apply(&mut self, k: i32, a: i32, b: i32) -> Result<Option<i32>> {
         if k == MOVE {
-            (self.x, self.y) = self.desktop.advance((self.x, self.y), a, b);
+            let [dx, dy] =
+                self.desktop
+                    .scaled_motion((self.x, self.y), [a, b], &mut self.remainder);
+            (self.x, self.y) = self.desktop.advance((self.x, self.y), dx, dy);
             self.motion_pending = true;
             if self.held.is_empty() && a.signum() == -self.side {
                 if let Some(y) = self.desktop.crossing(-self.side, (self.x, self.y)) {
@@ -225,6 +230,7 @@ mod tests {
             y: 100,
             desktop: Desktop::single(640, 480),
             motion_pending: false,
+            remainder: [0; 2],
         }
     }
     #[test]

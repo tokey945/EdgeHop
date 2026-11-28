@@ -7,6 +7,7 @@ pub struct Rect {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    pub gain_ppm: i32,
 }
 impl Rect {
     fn clamp(self, (x, y): (i32, i32)) -> (i32, i32) {
@@ -88,6 +89,19 @@ impl Desktop {
     fn screen_at(&self, p: (i32, i32)) -> Option<&Rect> {
         self.0.iter().find(|r| r.clamp(p) == p)
     }
+    pub fn scaled_motion(
+        &self,
+        p: (i32, i32),
+        delta: [i32; 2],
+        remainder: &mut [i64; 2],
+    ) -> [i32; 2] {
+        let gain = i64::from(self.screen_at(p).map_or(1_000_000, |r| r.gain_ppm));
+        std::array::from_fn(|i| {
+            let amount = i64::from(delta[i]) * gain + remainder[i];
+            remainder[i] = amount % 1_000_000;
+            (amount / 1_000_000).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+        })
+    }
     pub fn advance(&self, p: (i32, i32), dx: i32, dy: i32) -> (i32, i32) {
         let target = (p.0.saturating_add(dx), p.1.saturating_add(dy));
         if self.screen_at(target).is_some() {
@@ -110,6 +124,7 @@ impl Desktop {
             top: 0,
             right: w,
             bottom: h,
+            gain_ppm: 1000000,
         }])
     }
 }
@@ -124,6 +139,20 @@ pub fn ratio(y: i32, h: i32) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn slow_motion_preserves_subpoint_distance() {
+        let mut d = Desktop::single(1000, 1000);
+        d.0[0].gain_ppm = 690000;
+        let mut rem = [0; 2];
+        let mut sum = [0; 2];
+        for _ in 0..100 {
+            let v = d.scaled_motion((100, 100), [1, -1], &mut rem);
+            sum[0] += v[0];
+            sum[1] += v[1];
+        }
+        assert_eq!(sum, [69, -69]);
+        assert_eq!(rem, [0; 2]);
+    }
+    #[test]
     fn negative_origin_and_internal_seam() {
         let d = Desktop(vec![
             Rect {
@@ -131,12 +160,14 @@ mod tests {
                 top: -59,
                 right: 0,
                 bottom: 1021,
+                gain_ppm: 1000000,
             },
             Rect {
                 left: 0,
                 top: 0,
                 right: 1920,
                 bottom: 1080,
+                gain_ppm: 1000000,
             },
         ]);
         assert_eq!(d.crossing(1, (-1, 500)), None);
@@ -153,12 +184,14 @@ mod tests {
                 top: 0,
                 right: 800,
                 bottom: 500,
+                gain_ppm: 1000000,
             },
             Rect {
                 left: 0,
                 top: 550,
                 right: 800,
                 bottom: 1050,
+                gain_ppm: 1000000,
             },
         ]);
         let p = d.entry(1, 5005);

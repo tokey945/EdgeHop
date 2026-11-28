@@ -18,7 +18,7 @@ static BOOL CALLBACK screen(HMONITOR monitor, HDC dc, LPRECT rect,
   (void)monitor;
   (void)dc;
   ScreenList *list = (ScreenList *)param;
-  KmRect r = {rect->left, rect->top, rect->right, rect->bottom};
+  KmRect r = {rect->left, rect->top, rect->right, rect->bottom, 1000000};
   list->add(list->context, r);
   return TRUE;
 }
