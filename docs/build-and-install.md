@@ -78,7 +78,7 @@ open "$HOME/Applications/EdgeHop.app"
 将代码推到 GitHub 后，推送与 `src-tauri/tauri.conf.json` 版本一致的标签会启动打包。以当前版本 0.1.0 为例，在准备发布的提交上运行：
 
 ```sh
-git push origin main
+git push origin HEAD
 git tag v0.1.0
 git push origin v0.1.0
 ```
@@ -86,3 +86,5 @@ git push origin v0.1.0
 在 Actions 中查看 **Build release installers**。两个构建都成功后，工作流会创建 Release 草稿，并把 Windows x64 的 NSIS 安装程序（`*-setup.exe`）和兼容 Apple Silicon、Intel 的 macOS 通用安装镜像（`*.dmg`）附到 Assets。打开 Releases，核对草稿资产并选择 **Publish release**，用户即可下载。
 
 默认工作流使用 macOS 本地签名，尚未配置 Apple Developer ID 公证或 Windows 发布者签名。下载后可能出现系统安全提示。发布后续版本时，先更新项目版本、提交，再推送新的版本标签。
+
+已有标签但没有构建记录时，推送含手动触发入口的工作流提交，然后在 Actions → Build release installers → Run workflow 中选择默认分支，填写已有标签（例如 `v0.1.0`）。安装包会使用该标签对应的源码构建。

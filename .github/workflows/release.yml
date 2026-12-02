@@ -1,7 +1,16 @@
 name: Build release installers
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
   push:
     tags: ['v*']
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -22,12 +31,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
       - name: Check release version
-        run: node -e "if ('v' + require('./src-tauri/tauri.conf.json').version !== process.env.GITHUB_REF_NAME) throw Error('Tag must match the Tauri version')"
+        run: node -e "if ('v' + require('./src-tauri/tauri.conf.json').version !== process.env.RELEASE_TAG) throw Error('Tag must match the Tauri version')"
       - run: npm ci
       - if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -58,9 +69,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')" = true
-            gh release upload "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = true
+            gh release upload "$RELEASE_TAG" installers/*.exe installers/*.dmg --clobber
           else
-            gh release create "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg --verify-tag --draft --title "EdgeHop $GITHUB_REF_NAME" --generate-notes
+            gh release create "$RELEASE_TAG" installers/*.exe installers/*.dmg --verify-tag --draft --title "EdgeHop $RELEASE_TAG" --generate-notes
           fi
