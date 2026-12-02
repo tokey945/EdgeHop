@@ -9,6 +9,7 @@ use std::{
         mpsc::SyncSender,
         Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 
 pub const MOVE: i32 = 1;
@@ -35,26 +36,66 @@ unsafe fn km_inject(kind: i32, a: i32, b: i32) -> i32 {
 pub enum Mode {
     Local,
     Pending,
+    Receiving,
     Remote,
+}
+#[derive(Clone, Copy, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Keymap {
+    #[default]
+    K3,
+    Shortcut,
+    Physical,
+}
+impl Keymap {
+    fn map(self, code: i32) -> i32 {
+        match (self, code) {
+            (Self::K3, 0x15b) => 56,
+            (Self::K3, 56) => 0x15b,
+            (Self::K3, 0x15c) => 0x138,
+            (Self::K3, 0x138) => 0x15c,
+            (Self::Shortcut, 0x15b) => 29,
+            (Self::Shortcut, 29) => 0x15b,
+            (Self::Shortcut, 0x15c) => 0x11d,
+            (Self::Shortcut, 0x11d) => 0x15c,
+            _ => code,
+        }
+    }
 }
 pub struct Capture {
     desktop: Desktop,
     pub mode: Mode,
     side: i32,
+    edge_after: Instant,
+    local_motion: [i32; 2],
+    pub reclaim: bool,
+    keymap: Keymap,
+    pub hook_failed: bool,
     pressed: HashSet<(i32, i32)>,
     tx: SyncSender<Msg>,
     worker: std::thread::Thread,
 }
 impl Capture {
-    pub fn new(side: i32, desktop: Desktop, tx: SyncSender<Msg>) -> Self {
+    pub fn new(side: i32, desktop: Desktop, tx: SyncSender<Msg>, keymap: Keymap) -> Self {
         Self {
             desktop,
             mode: Mode::Local,
+            edge_after: Instant::now(),
+            local_motion: [0; 2],
+            reclaim: false,
+            keymap,
+            hook_failed: false,
             side,
             pressed: HashSet::new(),
             tx,
             worker: std::thread::current(),
         }
+    }
+    pub fn change_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.local_motion = [0; 2];
+        self.reclaim = false;
+        self.edge_after = Instant::now() + Duration::from_millis(180);
     }
     fn observe(&mut self, k: i32, a: i32, b: i32) -> (bool, Option<Msg>) {
         let remote = self.mode == Mode::Remote;
@@ -65,15 +106,48 @@ impl Capture {
                 self.pressed.remove(&(k, a));
             }
         }
-        if k == 5 && self.mode == Mode::Local && a == self.side && self.pressed.is_empty() {
+        if self.mode == Mode::Receiving {
+            if k == MOVE && Instant::now() >= self.edge_after {
+                self.local_motion[0] = self.local_motion[0].saturating_add(a);
+                self.local_motion[1] = self.local_motion[1].saturating_add(b);
+                self.reclaim |= self.local_motion.iter().any(|v| v.unsigned_abs() >= 6);
+            }
+            self.reclaim |= ((k == KEY || k == BUTTON) && b != 0) || k == WHEEL;
+            if self.reclaim {
+                self.worker.unpark();
+            }
+        }
+        if k == 5
+            && Instant::now() >= self.edge_after
+            && self.mode == Mode::Local
+            && a == self.side
+            && self.pressed.is_empty()
+        {
             self.mode = Mode::Pending;
             (false, Some(Msg::Enter(a, b.clamp(0, 10000))))
         } else if remote && (1..=4).contains(&k) {
-            (true, Some(Msg::Input(k, a, b)))
+            let code = if k == KEY { self.keymap.map(a) } else { a };
+            (true, Some(Msg::Input(k, code, b)))
         } else {
             (false, None)
         }
     }
+}
+#[tauri::command]
+pub fn enter_peer() -> Result<()> {
+    let mut guard = capture().lock().unwrap();
+    let cap = guard
+        .as_mut()
+        .filter(|_| LIVE.load(Ordering::Acquire))
+        .ok_or("请先以主控端连接设备")?;
+    let (_, msg) = cap.observe(5, cap.side, 5000);
+    let msg = msg.ok_or("请松开按键并确认当前正在控制本机")?;
+    if cap.tx.try_send(msg).is_err() {
+        cap.mode = Mode::Local;
+        return Err("输入队列繁忙，请重试".into());
+    }
+    cap.worker.unpark();
+    Ok(())
 }
 pub static LIVE: AtomicBool = AtomicBool::new(false);
 pub fn capture() -> &'static Mutex<Option<Capture>> {
@@ -95,6 +169,8 @@ pub extern "C" fn km_event(k: i32, a: i32, b: i32) -> i32 {
         || (k == 6 && c.mode != Mode::Local)
         || (c.mode == Mode::Pending && (k == KEY || k == BUTTON))
     {
+        c.hook_failed = k == 7;
+        c.worker.unpark();
         LIVE.store(false, Ordering::Release);
         return (k == 6) as i32;
     }
@@ -179,7 +255,7 @@ impl Receiver {
                     && (if k == KEY {
                         (1..=511).contains(&a)
                     } else {
-                        (1..=3).contains(&a)
+                        (1..=5).contains(&a)
                     }) =>
             {
                 if b != 0 {
@@ -208,6 +284,17 @@ impl Drop for Receiver {
         }
     }
 }
+#[cfg(target_os = "macos")]
+pub fn associate_cursor(connected: bool) -> Result<()> {
+    extern "C" {
+        fn km_associate_cursor(connected: i32) -> i32;
+    }
+    let err = unsafe { km_associate_cursor(i32::from(connected)) };
+    if err != 0 {
+        return Err(format!("Mac 无法切换本机光标关联状态 (Quartz {err})"));
+    }
+    Ok(())
+}
 pub fn position() -> Result<(i32, i32)> {
     let (mut x, mut y) = (0, 0);
     if unsafe { km_position(&mut x, &mut y) } == 0 {
@@ -215,6 +302,14 @@ pub fn position() -> Result<(i32, i32)> {
     } else {
         Ok((x, y))
     }
+}
+pub fn resume_local(p: (i32, i32)) -> Result<()> {
+    // Quartz can pause hardware motion after a warp. Re-associate immediately
+    // afterwards so the next physical delta moves the local pointer.
+    restore(p);
+    #[cfg(target_os = "macos")]
+    associate_cursor(true)?;
+    Ok(())
 }
 pub fn restore(p: (i32, i32)) {
     unsafe { km_warp(p.0, p.1) }
@@ -284,9 +379,92 @@ mod tests {
         }
     }
     #[test]
+    fn shortcut_mapping_preserves_sides_and_key_releases() {
+        for swap in [true, false] {
+            let (tx, _) = std::sync::mpsc::sync_channel(2);
+            let mut c = Capture::new(
+                1,
+                Desktop::single(640, 480),
+                tx,
+                if swap {
+                    Keymap::Shortcut
+                } else {
+                    Keymap::Physical
+                },
+            );
+            c.mode = Mode::Remote;
+            for (physical, shortcut) in [
+                (0x15b, 29),
+                (29, 0x15b),
+                (0x15c, 0x11d),
+                (0x11d, 0x15c),
+                (56, 56),
+                (0x138, 0x138),
+                (42, 42),
+                (54, 54),
+                (46, 46),
+            ] {
+                for down in [1, 0] {
+                    let expected = if swap { shortcut } else { physical };
+                    assert_eq!(
+                        c.observe(KEY, physical, down),
+                        (true, Some(Msg::Input(KEY, expected, down)))
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn side_buttons_block_boundary_return_and_release_on_disconnect() {
+        INJECTED.with_borrow_mut(Vec::clear);
+        let mut r = receiver();
+        for button in [4, 5] {
+            r.apply(BUTTON, button, 1).unwrap();
+            assert_eq!(r.apply(MOVE, -10, 0).unwrap(), None);
+            r.apply(BUTTON, button, 0).unwrap();
+        }
+        r.apply(BUTTON, 5, 1).unwrap();
+        drop(r);
+        INJECTED.with_borrow(|v| assert_eq!(v.last(), Some(&(BUTTON, 5, 0))));
+    }
+    #[test]
+    fn physical_motion_reclaims_once_and_does_not_bounce_at_edge() {
+        let (tx, _) = std::sync::mpsc::sync_channel(4);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::Physical);
+        c.change_mode(Mode::Receiving);
+        c.observe(MOVE, 100, 0);
+        assert!(!c.reclaim);
+        c.edge_after = Instant::now();
+        for dx in [2, -2, 2, 2] {
+            c.observe(MOVE, dx, 0);
+            assert!(!c.reclaim);
+        }
+        c.observe(MOVE, 2, 0);
+        assert!(c.reclaim);
+        c.change_mode(Mode::Local);
+        assert!(!c.reclaim);
+        assert_eq!(c.observe(5, 1, 5000).1, None);
+        c.edge_after = Instant::now();
+        assert_eq!(c.observe(5, 1, 5000).1, Some(Msg::Enter(1, 5000)));
+    }
+    #[test]
+    fn k3_layout_is_reversible() {
+        for (mac, win) in [
+            (29, 29),
+            (56, 0x15b),
+            (0x15b, 56),
+            (0x15c, 0x138),
+            (0x11d, 0x11d),
+            (42, 42),
+        ] {
+            assert_eq!(Keymap::K3.map(mac), win);
+            assert_eq!(Keymap::K3.map(win), mac);
+        }
+    }
+    #[test]
     fn crossing_only_with_free_keys() {
         let (tx, _) = std::sync::mpsc::sync_channel(2);
-        let mut c = Capture::new(1, Desktop::single(640, 480), tx);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::Physical);
         c.observe(KEY, 29, 1);
         assert!(c.observe(5, 1, 100).1.is_none());
         c.observe(KEY, 29, 0);

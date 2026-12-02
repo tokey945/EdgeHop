@@ -1,5 +1,5 @@
 use crate::{
-    input::{self, Capture, Mode, Receiver, LIVE},
+    input::{self, Capture, Keymap, Mode, Receiver, LIVE},
     wire::{self, Msg, Result},
 };
 use serde::Serialize;
@@ -77,6 +77,7 @@ fn state() -> &'static Mutex<State> {
 }
 fn phase(p: &str, detail: &str) {
     let mut s = state().lock().unwrap();
+    crate::logs::event("phase", detail);
     s.ui.phase = p.into();
     s.ui.detail = detail.into();
     s.ui.code.clear();
@@ -113,7 +114,13 @@ fn lan(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || ip.is_loopback()
 }
 #[tauri::command]
-pub fn start(app: tauri::AppHandle, role: String, address: String, side: String) -> Result<()> {
+pub fn start(
+    app: tauri::AppHandle,
+    role: String,
+    address: String,
+    side: String,
+    keymap: Option<Keymap>,
+) -> Result<()> {
     let controller = match role.as_str() {
         "controller" => true,
         "receiver" => false,
@@ -151,7 +158,9 @@ pub fn start(app: tauri::AppHandle, role: String, address: String, side: String)
     use tauri::Manager;
     let downloads = app.path().download_dir().ok();
     thread::spawn(move || {
-        let result = run(controller, ip, side, downloads);
+        let started = Instant::now();
+        crate::logs::event("start", &format!("role={role} target={ip} side={side}"));
+        let result = run(controller, ip, side, downloads, keymap.unwrap_or_default());
         LIVE.store(false, Ordering::Release);
         let mut s = state().lock().unwrap();
         s.socket.take();
@@ -160,6 +169,16 @@ pub fn start(app: tauri::AppHandle, role: String, address: String, side: String)
         s.ui.peer_platform.clear();
         s.ui.peer_name.clear();
         s.ui.code.clear();
+        crate::logs::event(
+            "end",
+            &format!(
+                "duration_ms={} phase={} cancelled={} result={:?}",
+                started.elapsed().as_millis(),
+                s.ui.phase,
+                s.cancelled,
+                result
+            ),
+        );
         s.ui.detail = match result {
             Err(e) if !s.cancelled => format!("连接已结束 · {e}"),
             _ => "共享已停止，本机控制已恢复".into(),
@@ -210,6 +229,7 @@ fn run(
     ip: Ipv4Addr,
     side: i32,
     downloads: Option<std::path::PathBuf>,
+    keymap: Keymap,
 ) -> Result<()> {
     let desktop = crate::desktop::Desktop::read()?;
     if unsafe { input::km_permission(controller as i32) } == 0 {
@@ -232,20 +252,24 @@ fn run(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     socket
-        .set_write_timeout(Some(Duration::from_millis(600)))
+        .set_write_timeout(Some(Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;
-    let (code, cipher, platform, names_supported, images_supported) =
+    let (code, cipher, platform, names_supported, images_supported, duplex) =
         wire::handshake(&mut socket, controller)?;
     {
         let mut s = state().lock().unwrap();
-        s.ui.peer_platform = platform;
-        s.ui.phase = "pairing".into();
-        s.ui.detail = "等待双方核对配对码".into();
+        crate::logs::event(
+            "handshake",
+            &format!("peer={} platform={platform}", s.ui.peer),
+        );
+        s.ui.peer_platform = platform.clone();
+        s.ui.phase = if controller { "waiting" } else { "pairing" }.into();
+        s.ui.detail = "等待接收端允许连接".into();
         s.ui.code = code;
     }
     let deadline = Instant::now() + Duration::from_secs(90);
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-    while live() && !state().lock().unwrap().confirmed {
+    while !controller && live() && !state().lock().unwrap().confirmed {
         match socket.peek(&mut [0; 1]) {
             Ok(0) => return Err("对端取消配对".into()),
             Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.to_string()),
@@ -277,9 +301,19 @@ fn run(
         };
         state().lock().unwrap().ui.peer_name = clean_name(&name);
     }
-    socket
-        .set_read_timeout(Some(Duration::from_millis(1400)))
-        .map_err(|e| e.to_string())?;
+    let side = if duplex && controller {
+        wire::send(&mut socket, &cipher, &Msg::Layout(side))?;
+        side
+    } else if duplex {
+        match wire::recv(&mut socket, &cipher)? {
+            Msg::Layout(n @ (-1 | 1)) => -n,
+            _ => return Err("对端布局无效".into()),
+        }
+    } else {
+        side
+    };
+    let can_drive = controller || (duplex && unsafe { input::km_permission(1) } != 0);
+    socket.set_read_timeout(None).map_err(|e| e.to_string())?;
     let mut read = socket.try_clone().map_err(|e| e.to_string())?;
     let (net_tx, net_rx) = mpsc::sync_channel(1024);
     let reader_cipher = cipher.clone();
@@ -288,8 +322,17 @@ fn run(
         pump_messages(|| wire::recv(&mut read, &reader_cipher), net_tx, worker);
     });
     let (out, events) = mpsc::sync_channel(2048);
-    let hook = if controller {
-        *input::capture().lock().unwrap() = Some(Capture::new(side, desktop.clone(), out));
+    let hook = if can_drive {
+        *input::capture().lock().unwrap() = Some(Capture::new(
+            side,
+            desktop.clone(),
+            out,
+            if !platform.is_empty() && platform != std::env::consts::OS {
+                keymap
+            } else {
+                Keymap::Physical
+            },
+        ));
         Some(thread::spawn(|| unsafe { input::km_run() }))
     } else {
         None
@@ -304,6 +347,7 @@ fn run(
         },
     );
     let mut receiver: Option<Receiver> = None;
+    let mut entry_height = 5000;
     let mut saved = None;
     let mut enter_sent = None;
     let mut probe_sent = None;
@@ -314,12 +358,11 @@ fn run(
         let mut pulse = Instant::now();
         let mut seen = Instant::now();
         let mut perm = Instant::now();
+        let mut health = Instant::now();
+        let mut max_gap_ms = 0;
         while live() {
-            if seen.elapsed() > Duration::from_millis(1500) {
-                return Err("心跳超时".into());
-            }
             if perm.elapsed() >= Duration::from_secs(1) {
-                if unsafe { km_granted(controller as i32) } == 0 {
+                if unsafe { km_granted(can_drive as i32) } == 0 {
                     return Err("系统输入权限已撤销".into());
                 }
                 if crate::desktop::Desktop::read()? != desktop {
@@ -331,11 +374,29 @@ fn run(
                 wire::send(&mut socket, &cipher, &Msg::Pulse)?;
                 pulse = Instant::now();
             }
+            if receiver.is_some() {
+                let reclaim = {
+                    let mut guard = input::capture().lock().unwrap();
+                    guard.as_mut().is_some_and(|c| {
+                        if !c.reclaim {
+                            return false;
+                        }
+                        c.change_mode(Mode::Local);
+                        true
+                    })
+                };
+                if reclaim {
+                    receiver.take();
+                    wire::send(&mut socket, &cipher, &Msg::Back(entry_height))?;
+                    phase("local", "本机实体输入已收回控制");
+                }
+            }
             let mut drained_net = 0;
             for _ in 0..128 {
                 match net_rx.try_recv() {
                     Ok(m) => {
                         drained_net += 1;
+                        max_gap_ms = max_gap_ms.max(seen.elapsed().as_millis());
                         seen = Instant::now();
                         match m {
                             Msg::Pulse => {}
@@ -351,56 +412,77 @@ fn run(
                                     wire::send(&mut socket, &cipher, &reply)?;
                                 }
                             }
-                            Msg::Probe if !controller => {
+                            Msg::Probe if !controller || duplex => {
                                 if let Some(r) = receiver.as_mut() {
                                     r.flush_motion()?;
                                 }
                                 wire::send(&mut socket, &cipher, &Msg::ProbeAck)?
                             }
-                            Msg::ProbeAck if controller => {
+                            Msg::ProbeAck if can_drive => {
                                 if let Some(start) = probe_sent.take() {
                                     sample(&mut input_samples, start, 1);
                                 }
                             }
-                            Msg::Enter(s, y) if !controller && receiver.is_none() => {
+                            Msg::Enter(s, y) if (!controller || duplex) && receiver.is_none() => {
+                                if let Some(c) = input::capture().lock().unwrap().as_mut() {
+                                    if c.mode == Mode::Remote
+                                        || (controller && c.mode == Mode::Pending)
+                                    {
+                                        continue;
+                                    }
+                                    c.change_mode(Mode::Receiving);
+                                }
+                                entry_height = y;
                                 receiver = Some(Receiver::enter(desktop.clone(), s, y)?);
                                 wire::send(&mut socket, &cipher, &Msg::Ready)?;
-                                phase("remote", "正在接收对端键鼠");
+                                phase("receiving", "正在接收对端键鼠");
                             }
-                            Msg::Ready if controller => {
+                            Msg::Ready if can_drive => {
                                 if let Some(start) = enter_sent.take() {
                                     sample(&mut switch_samples, start, 0);
                                 }
                                 let position = input::position()?;
                                 saved = Some(position);
+                                // Windows derives movement from cursor positions. Quartz supplies
+                                // relative deltas, and a center warp can feed a reverse delta back.
+                                #[cfg(windows)]
                                 input::restore(desktop.center(position));
                                 let mut cap = input::capture().lock().unwrap();
                                 let c = cap.as_mut().unwrap();
                                 if c.mode != Mode::Pending {
                                     return Err("切换顺序无效".into());
                                 }
+                                #[cfg(target_os = "macos")]
+                                input::associate_cursor(false)?;
                                 c.mode = Mode::Remote;
+                                drop(cap);
+                                sharing.handoff();
                                 phase("remote", "正在控制接收端");
                             }
-                            Msg::Input(k, a, b) if !controller => {
+                            Msg::Input(k, a, b) if !controller || duplex => {
                                 if let Some(r) = &mut receiver {
                                     if let Some(y) = r.apply(k, a, b)? {
+                                        // The other desktop can resume before we finish painting its last edge position.
+                                        wire::send(&mut socket, &cipher, &Msg::Back(y))?;
                                         r.flush_motion()?;
                                         receiver = None;
-                                        wire::send(&mut socket, &cipher, &Msg::Back(y))?;
+                                        if let Some(c) = input::capture().lock().unwrap().as_mut() {
+                                            c.change_mode(Mode::Local);
+                                        }
+                                        sharing.handoff();
                                         phase("local", "已连接 · 等待主控跨屏");
                                     }
                                 }
                             }
-                            Msg::Back(y) if controller => {
+                            Msg::Back(y) if can_drive => {
                                 let mut cap = input::capture().lock().unwrap();
                                 let c = cap.as_mut().unwrap();
                                 if c.mode != Mode::Remote {
                                     return Err("返回顺序无效".into());
                                 }
-                                c.mode = Mode::Local;
+                                c.change_mode(Mode::Local);
                                 drop(cap);
-                                input::restore(desktop.entry(side, y));
+                                input::resume_local(desktop.entry(side, y))?;
                                 saved = None;
                                 phase("local", "已连接 · 正在控制本机");
                             }
@@ -410,6 +492,29 @@ fn run(
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Err("对端断开或连接超时".into()),
                 }
+            }
+            let timeout = if receiver.is_some() {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(10)
+            };
+            if health.elapsed() >= Duration::from_secs(60) {
+                crate::logs::event(
+                    "health",
+                    &format!(
+                        "max_receive_gap_ms={max_gap_ms} last_receive_ms={} peer_control_active={}",
+                        seen.elapsed().as_millis(),
+                        receiver.is_some()
+                    ),
+                );
+                health = Instant::now();
+                max_gap_ms = 0;
+            }
+            if seen.elapsed() > timeout {
+                return Err(format!(
+                    "心跳超时，距上次收到数据 {} ms",
+                    seen.elapsed().as_millis()
+                ));
             }
             if let Some(r) = receiver.as_mut() {
                 r.flush_motion()?;
@@ -424,6 +529,14 @@ fn run(
                     Ok(m) => {
                         drained_local += 1;
                         if matches!(m, Msg::Enter(..)) {
+                            if !input::capture()
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|c| c.mode == Mode::Pending)
+                            {
+                                continue;
+                            }
                             enter_sent = Some(Instant::now());
                         }
                         if matches!(m, Msg::Input(..)) && input_start.is_none() {
@@ -450,15 +563,24 @@ fn run(
     let _ = socket.shutdown(Shutdown::Both);
     drop(net_rx); // Release a reader blocked on a full queue before joining it.
     drop(receiver);
-    *input::capture().lock().unwrap() = None;
+    let failed = input::capture()
+        .lock()
+        .unwrap()
+        .take()
+        .is_some_and(|c| c.hook_failed);
     if let Some(p) = saved {
-        input::restore(p)
+        if let Err(error) = input::resume_local(p) {
+            crate::logs::event("cursor_restore", &error);
+        }
     }
     LIVE.store(false, Ordering::Release);
     if let Some(hook) = hook {
         let _ = hook.join();
     }
     let _ = reader.join();
+    if failed {
+        return Err("系统输入监听启动失败或已被禁用。Mac 主控请检查 EdgeHop 的辅助功能与输入监控权限，然后退出并重新打开。".into());
+    }
     result
 }
 fn pump_messages(
@@ -466,7 +588,14 @@ fn pump_messages(
     tx: mpsc::SyncSender<Msg>,
     worker: thread::Thread,
 ) {
-    while let Ok(msg) = next() {
+    loop {
+        let msg = match next() {
+            Ok(msg) => msg,
+            Err(e) => {
+                crate::logs::event("reader_exit", &e);
+                break;
+            }
+        };
         if tx.send(msg).is_err() {
             break;
         }

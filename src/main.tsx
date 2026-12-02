@@ -5,16 +5,13 @@ import {
   Activity,
   ArrowLeftRight,
   Cable,
-  Check,
 
   CircleHelp,
-  Sun, Moon, MonitorCog,
 
   LayoutGrid,
   Monitor,
   MousePointer2,
   Network,
-  Palette,
 
 
   Plug,
@@ -24,6 +21,7 @@ import {
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import "./style.css";
+import { SessionLogs } from "./session-logs";
 import { TransferCenter } from "./transfer-center";
 
 type Status = {
@@ -48,12 +46,6 @@ const idle: Status = {
   peer_platform: "",
   metrics: [],
 };
-const colors = [
-  ["blue", "靛蓝", "#395be7"],
-  ["jade", "松绿", "#157360"],
-  ["plum", "梅紫", "#8347a0"],
-  ["amber", "琥珀", "#a05112"],
-] as const;
 function remembered(key: string, fallback: string) {
   try {
     return localStorage.getItem(key) || fallback;
@@ -73,27 +65,14 @@ function App() {
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const [pollError, setPollError] = useState("");
+  const [keymap,setKeymap]=useState(()=>remembered("km-keymap","k3"));
   const [role, setRole] = useState("controller"),
     [side, setSide] = useState("right"),
     [ip, setIP] = useState(() => remembered("km-ip", ""));
   const [page, setPage] = useState("workspace"),
-    [selected, setSelected] = useState("local"),
-    [appearance, setAppearance] = useState(() => remembered("edgehop-appearance", "system")),
-    [color, setColor] = useState(() => {
-      const saved = remembered("km-color", "blue");
-      return colors.some(([id]) => id === saved) ? saved : "blue";
-    });
-  const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
-  useEffect(() => {
-    const media = matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setSystemDark(media.matches);
-    media.addEventListener("change", update);
-    update();
-    return () => media.removeEventListener("change", update);
-  }, []);
-  const dark = appearance === "dark" || (appearance === "system" && systemDark);
+    [selected, setSelected] = useState("local");
   const active = status.phase !== "idle",
-    connected = ["local", "remote"].includes(status.phase),
+    connected = ["local", "remote", "receiving"].includes(status.phase),
     controller = role === "controller";
   useEffect(() => {
     let ended = false;
@@ -128,12 +107,12 @@ function App() {
   }
   const start = () => {
     remember("km-ip", ip.trim());
-    void run("start", { role, side, address: ip.trim() });
+    void run("start", { role, side, address: ip.trim(), keymap });
   };
   useLayoutEffect(() => {document.querySelector("main")?.scrollTo(0,0);},[page,selected]);
   const platformName = (os:string) => os === "windows" ? "Windows" : os === "macos" ? "Mac" : "";
   const localName = "本机 " + platformName(status.local_platform);
-  const targetLocal = controller === (status.phase === "local");
+  const targetLocal = status.phase !== "remote";
   const selectedLocal = selected === "local";
   const peerName = platformName(status.peer_platform) || "对端设备";
   const platform = selectedLocal ? status.local_platform : status.peer_platform;
@@ -148,8 +127,9 @@ function App() {
     </button>
   );
   return (
-    <div className="shell" data-color={color} data-dark={dark}>
+    <div className="shell" data-macos={isTauri() && navigator.platform.startsWith("Mac")}>
       <aside>
+        <div className="mac-window-drag" data-tauri-drag-region />
         <div className="brand"><img src="/edgehop.png" alt="" /><strong>EdgeHop</strong></div>
         <nav>
           {nav("workspace", "设备工作台", LayoutGrid)}
@@ -162,32 +142,6 @@ function App() {
             <i className="device-symbol" data-connected={connected} aria-hidden="true"><Monitor size={20}/></i><span>{id === "local" ? localName : peerName}<small className="device-name" title={id === "local" ? status.local_name : status.peer_name}>{id === "local" ? status.local_name || "设备名称暂不可用" : status.peer_name || (connected ? "对端未提供名称" : "连接后显示设备名")}</small><small>{id === "local" ? (controller ? "主控端" : "接收端") : connected ? "已连接" : "等待连接"}</small></span>
           </button>)}
         </section>
-        <div className="theme">
-          <label>外观</label>
-          <div className="modes" role="group" aria-label="外观">{([["system","跟随系统",MonitorCog],["light","浅色",Sun],["dark","深色",Moon]] as const).map(([id,label,Icon]) =>
-            <button title={label} aria-label={label} aria-pressed={appearance === id} key={id} onClick={() => {setAppearance(id); remember("edgehop-appearance",id)}}><Icon size={15}/><span>{label}</span></button>)}</div>
-          <label>
-            <Palette size={15} />
-            主题色
-          </label>
-          <div className="swatches">
-            {colors.map(([id, label, hex]) => (
-              <button
-                key={id}
-                title={label}
-                aria-label={label}
-                aria-pressed={color === id}
-                style={{ background: hex }}
-                onClick={() => {
-                  setColor(id);
-                  remember("km-color", id);
-                }}
-              >
-                {color === id && <Check size={13} />}
-              </button>
-            ))}
-          </div>
-        </div>
       </aside>
       <main>
         <article>
@@ -204,14 +158,13 @@ function App() {
           )}
           {status.phase === "pairing" && (
             <Card className="pair">
-              <h2>核对设备配对码</h2>
-              <p>确认两端显示相同的配对码后继续。</p>
-              <output>{status.code}</output>
+              <h2>允许设备连接？</h2>
+              <p>来自 {status.peer} 的设备请求共享键鼠、剪贴板和文件。</p>
               <Button
                 disabled={busy}
                 onClick={() => run("confirm", { code: status.code })}
               >
-                一致，确认配对
+                允许连接
               </Button>{" "}
               <Button
                 variant="outline"
@@ -265,6 +218,12 @@ function App() {
                           placeholder="192.168.1.20"
                           onChange={(e) => setIP(e.target.value)}
                         />
+                        <label htmlFor="keymap">修饰键映射</label>
+                        <select id="keymap" value={keymap} onChange={e=>{setKeymap(e.target.value);remember("km-keymap",e.target.value)}}>
+                          <option value="k3">K3 Pro · Command ↔ Alt，左 Option ↔ Win</option>
+                          <option value="shortcut">快捷键 · Command ↔ Ctrl，Control ↔ Win</option>
+                          <option value="physical">原键位 · Command ↔ Win，Control ↔ Ctrl</option>
+                        </select>
                         <label htmlFor="side">对端位置</label>
                         <select
                           id="side"
@@ -299,13 +258,16 @@ function App() {
                     {status.detail}
                   </p>
                   {status.peer && <code>{status.peer}</code>}
+                  {controller && status.phase==="local" && <>
+                    <p>从本机整组屏幕的最{side==="left"?"左":"右"}侧向外移出，或手动切换。</p>
+                    <Button className="connect" disabled={busy} onClick={()=>run("enter_peer")}><ArrowLeftRight/>切换到对端</Button>
+                  </>}
                   <div className="hint">
                     <CircleHelp size={16} />
                     <div>
                       <strong>紧急收回控制</strong>
                       <p>
-                        在主控键盘按 <kbd>F12</kbd>。Mac 功能键模式下按 Fn +
-                        F12。
+                        Mac 可按 <kbd>Fn + Esc</kbd>，两端均可按 <kbd>Ctrl + Alt + Esc</kbd>。
                       </p>
                     </div>
                   </div>
@@ -319,6 +281,7 @@ function App() {
                 会话诊断
               </h2>
               <p>{status.detail}</p>
+
               {status.peer && <code>{status.peer}</code>}
               {status.metrics.some(Boolean) ? (
                 status.metrics.filter(Boolean).map((m) => (
@@ -333,6 +296,7 @@ function App() {
               )}
             </Card>
           )}
+          {page === "diagnostics" && <SessionLogs openFolder={()=>run("open_logs")}/>}
         </article>
       </main>
     </div>

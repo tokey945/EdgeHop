@@ -1,11 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod desktop;
 mod input;
+mod logs;
 mod session;
 mod sharing;
 mod wire;
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            use tauri::Manager;
+            logs::init(app.path().app_log_dir()?)?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             sharing::share_status,
             sharing::reveal_file,
@@ -14,6 +20,9 @@ fn main() {
             sharing::file_chunk,
             sharing::file_end,
             sharing::file_abort,
+            input::enter_peer,
+            logs::open_logs,
+            logs::recent_logs,
             session::start,
             session::stop,
             session::status,

@@ -13,6 +13,9 @@
       {
         "title": "EdgeHop",
         "dragDropEnabled": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 16, "y": 18 },
         "width": 1040,
         "height": 790,
         "minWidth": 520,
@@ -20,6 +23,7 @@
       }
     ],
     "security": {
+      "capabilities": [{ "identifier": "main-window", "windows": ["main"], "permissions": ["core:default", "core:window:allow-start-dragging"] }],
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost 'self'"
     }
   },

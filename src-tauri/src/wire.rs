@@ -23,6 +23,7 @@ pub enum Msg {
     FileResult(u64, String),
     Enter(i32, i32),
     Ready,
+    Layout(i32),
     Input(i32, i32, i32),
     Back(i32),
     Pulse,
@@ -50,7 +51,7 @@ fn frame_write(s: &mut TcpStream, data: &[u8]) -> Result<()> {
 pub fn handshake(
     s: &mut TcpStream,
     controller: bool,
-) -> Result<(String, Cipher, String, bool, bool)> {
+) -> Result<(String, Cipher, String, bool, bool, bool)> {
     // macOS can pass the listener's O_NONBLOCK flag to an accepted socket.
     s.set_nonblocking(false).map_err(|e| e.to_string())?;
     let err = |e: snow::Error| e.to_string();
@@ -69,12 +70,16 @@ pub fn handshake(
     let mut platform = String::new();
     let mut names_supported = false;
     let mut images_supported = false;
+    let mut duplex = false;
+    let duplex_caps = format!("{}+duplex+image+name", std::env::consts::OS);
     let image_caps = format!("{}+image+name", std::env::consts::OS);
     let extended = format!("{}+name", std::env::consts::OS);
     for turn in 0..3 {
         if (turn % 2 == 0) == controller {
             let info = if turn == 0 {
-                b"name-v1+image".as_slice()
+                b"name-v1+image+duplex".as_slice()
+            } else if duplex {
+                duplex_caps.as_bytes()
             } else if images_supported {
                 image_caps.as_bytes()
             } else if names_supported {
@@ -87,14 +92,17 @@ pub fn handshake(
         } else {
             let n = h.read_message(&frame_read(s)?, &mut buf).map_err(err)?;
             if turn == 0 {
-                images_supported = &buf[..n] == b"name-v1+image";
+                duplex = &buf[..n] == b"name-v1+image+duplex";
+                images_supported = duplex || &buf[..n] == b"name-v1+image";
                 names_supported = images_supported || &buf[..n] == b"name-v1";
             } else {
                 let raw = &buf[..n];
                 names_supported = raw.ends_with(b"+name");
                 let os = raw.strip_suffix(b"+name").unwrap_or(raw);
                 images_supported = os.ends_with(b"+image");
-                platform = match os.strip_suffix(b"+image").unwrap_or(os) {
+                let os = os.strip_suffix(b"+image").unwrap_or(os);
+                duplex = os.ends_with(b"+duplex");
+                platform = match os.strip_suffix(b"+duplex").unwrap_or(os) {
                     b"windows" => "windows",
                     b"macos" => "macos",
                     _ => "",
@@ -115,6 +123,7 @@ pub fn handshake(
         platform,
         names_supported,
         images_supported,
+        duplex,
     ))
 }
 pub fn send(s: &mut TcpStream, c: &Cipher, msg: &Msg) -> Result<()> {
@@ -149,8 +158,8 @@ mod tests {
             let mut s = l.accept().unwrap().0;
             s.set_nonblocking(true).unwrap();
             accepted.send(()).unwrap();
-            let (code, c, platform, names, images) = handshake(&mut s, false).unwrap();
-            assert!(names && images);
+            let (code, c, platform, names, images, duplex) = handshake(&mut s, false).unwrap();
+            assert!(names && images && duplex);
             assert_eq!(platform, std::env::consts::OS);
             assert_eq!(recv(&mut s, &c).unwrap(), Msg::Enter(1, 5000));
             send(&mut s, &c, &Msg::Ready).unwrap();
@@ -161,8 +170,8 @@ mod tests {
         });
         let mut s = TcpStream::connect(addr).unwrap();
         ready.recv().unwrap();
-        let (code, c, platform, names, images) = handshake(&mut s, true).unwrap();
-        assert!(names && images);
+        let (code, c, platform, names, images, duplex) = handshake(&mut s, true).unwrap();
+        assert!(names && images && duplex);
         assert_eq!(platform, std::env::consts::OS);
         send(&mut s, &c, &Msg::Enter(1, 5000)).unwrap();
         assert_eq!(recv(&mut s, &c).unwrap(), Msg::Ready);

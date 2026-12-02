@@ -73,6 +73,11 @@ static LRESULT CALLBACK mouse(int n, WPARAM msg, LPARAM param) {
       case WM_RBUTTONUP:
         button = 2;
         break;
+      case WM_XBUTTONDOWN:
+      case WM_XBUTTONUP:
+        button = HIWORD(e->mouseData) == XBUTTON1 ? 4 : 5;
+        down = msg == WM_XBUTTONDOWN;
+        break;
       case WM_MBUTTONDOWN:
         down = 1; /* fall through */
       case WM_MBUTTONUP:
@@ -88,12 +93,16 @@ static LRESULT CALLBACK mouse(int n, WPARAM msg, LPARAM param) {
   return CallNextHookEx(NULL, n, msg, param);
 }
 
+static unsigned char modifiers[256];
 static LRESULT CALLBACK keyboard(int n, WPARAM msg, LPARAM param) {
   if (n == HC_ACTION) {
     KBDLLHOOKSTRUCT *e = (KBDLLHOOKSTRUCT *)param;
     if (!(e->flags & LLKHF_INJECTED)) {
       int down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-      if (down && e->vkCode == VK_F12 && km_event(KM_ESCAPE, 0, 0))
+      if (e->vkCode < 256) modifiers[e->vkCode] = (unsigned char)down;
+      if (down && e->vkCode == VK_ESCAPE &&
+          (modifiers[VK_CONTROL] || modifiers[VK_LCONTROL] || modifiers[VK_RCONTROL]) &&
+          (modifiers[VK_MENU] || modifiers[VK_LMENU] || modifiers[VK_RMENU]) && km_event(KM_ESCAPE, 0, 0))
         return 1;
       if (km_event(KM_KEY,
                    (int)e->scanCode | ((e->flags & LLKHF_EXTENDED) ? 256 : 0),
@@ -104,6 +113,7 @@ static LRESULT CALLBACK keyboard(int n, WPARAM msg, LPARAM param) {
   return CallNextHookEx(NULL, n, msg, param);
 }
 void km_run(void) {
+  ZeroMemory(modifiers, sizeof(modifiers));
   SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse, GetModuleHandleW(NULL), 0);
   key_hook =
@@ -142,9 +152,13 @@ int km_inject(int kind, int a, int b) {
           {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN},
           {MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_RIGHTDOWN},
           {MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MIDDLEDOWN}};
-      if (a < 1 || a > 3)
+      if (a < 1 || a > 5)
         return 0;
-      in.mi.dwFlags = flags[a - 1][!!b];
+      if (a <= 3) in.mi.dwFlags = flags[a - 1][!!b];
+      else {
+        in.mi.dwFlags = b ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        in.mi.mouseData = a == 4 ? XBUTTON1 : XBUTTON2;
+      }
     } else if (kind == KM_WHEEL) {
       in.mi.dwFlags = a ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
       in.mi.mouseData = (DWORD)(a ? a : b);

@@ -311,10 +311,10 @@ pub struct Session {
     images_supported: bool,
     sending_image: Option<(Vec<u8>, usize)>,
     receiving_image: Option<ImageBuffer>,
+    handoff: Option<u64>,
     clip_version: u64,
     retries: ClipboardRetries,
     last: Instant,
-    enabled: bool,
 }
 impl Session {
     pub fn new(folder: Option<PathBuf>, images_supported: bool) -> Self {
@@ -331,10 +331,10 @@ impl Session {
             images_supported,
             sending_image: None,
             receiving_image: None,
+            handoff: None,
             clip_version: version(),
             retries: Default::default(),
             last: Instant::now(),
-            enabled: s.view.enabled,
         }
     }
     fn create(&self, id: u64, name: &str, total: u64) -> Result<Incoming> {
@@ -515,8 +515,14 @@ impl Session {
         }
         Ok(None)
     }
+    pub fn handoff(&mut self) {
+        if shared().lock().unwrap().view.enabled {
+            self.handoff = Some(version());
+            self.retries = Default::default();
+        }
+    }
     pub fn tick(&mut self, mut send: impl FnMut(&Msg) -> Result<()>) -> Result<()> {
-        if self.last.elapsed() >= Duration::from_millis(100) {
+        if self.handoff.is_some() || self.last.elapsed() >= Duration::from_millis(100) {
             self.last = Instant::now();
             let enabled = shared().lock().unwrap().view.enabled;
             let seq = version();
@@ -525,7 +531,7 @@ impl Session {
                 self.receiving_image = None;
             }
             let mut retry = false;
-            if enabled && self.enabled && seq != self.clip_version {
+            if enabled && self.handoff == Some(seq) {
                 match read_clipboard() {
                     Ok(ClipboardData::Image(img)) => {
                         if !self.images_supported {
@@ -563,10 +569,10 @@ impl Session {
                 }
             }
             if !retry {
+                self.handoff = None;
                 self.clip_version = seq;
                 self.retries = Default::default();
             }
-            self.enabled = enabled;
         }
         if self.sending_image.is_some() && !shared().lock().unwrap().view.enabled {
             self.sending_image = None;

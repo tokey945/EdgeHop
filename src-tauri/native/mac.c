@@ -85,6 +85,9 @@ int km_position(int *x, int *y) {
   return 1;
 }
 void km_warp(int x, int y) { CGWarpMouseCursorPosition(CGPointMake(x, y)); }
+int km_associate_cursor(int connected) {
+  return (int)CGAssociateMouseAndMouseCursorPosition(connected != 0);
+}
 static CGEventRef capture(CGEventTapProxy proxy, CGEventType t, CGEventRef e,
                           void *ctx) {
   (void)proxy;
@@ -104,7 +107,10 @@ static CGEventRef capture(CGEventTapProxy proxy, CGEventType t, CGEventRef e,
                    ? CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,
                                            (CGKeyCode)k)
                    : t == kCGEventKeyDown;
-    if (k == 111 && down && km_event(KM_ESCAPE, 0, 0))
+    CGEventFlags flags = CGEventGetFlags(e);
+    if (k == 53 && down && ((flags & kCGEventFlagMaskSecondaryFn) ||
+        ((flags & kCGEventFlagMaskControl) && (flags & kCGEventFlagMaskAlternate))) &&
+        km_event(KM_ESCAPE, 0, 0))
       return NULL;
     if (k < 128 && pc[k])
       consume = km_event(KM_KEY, pc[k], down);
@@ -122,12 +128,14 @@ static CGEventRef capture(CGEventTapProxy proxy, CGEventType t, CGEventRef e,
           (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
            kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand))) {
       CGPoint p = CGEventGetLocation(e);
-      km_boundary(dx > 0 ? 1 : -1, (int)floor(p.x), (int)floor(p.y));
+      // Retina locations can be fractional; round toward the outgoing edge.
+      int x = dx > 0 ? (int)ceil(p.x) : (int)floor(p.x);
+      km_boundary(dx > 0 ? 1 : -1, x, (int)floor(p.y));
     }
   } else {
     int button =
         (int)CGEventGetIntegerValueField(e, kCGMouseEventButtonNumber) + 1;
-    if (button <= 3)
+    if (button >= 1 && button <= 5)
       consume =
           km_event(KM_BUTTON, button,
                    t == kCGEventLeftMouseDown || t == kCGEventRightMouseDown ||
@@ -153,7 +161,9 @@ void km_run(void) {
     return;
   }
   CFRunLoopSourceRef s = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+  if (!s) { CFRelease(tap); km_event(KM_ERROR, 0, 0); return; }
   CFRunLoopAddSource(CFRunLoopGetCurrent(), s, kCFRunLoopCommonModes);
+  CGEventTapEnable(tap, true);
   while (km_alive())
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
   CFRunLoopRemoveSource(CFRunLoopGetCurrent(), s, kCFRunLoopCommonModes);
@@ -161,8 +171,8 @@ void km_run(void) {
   CFRelease(s);
   CFRelease(tap);
 }
-static int buttons[3], clicks[3], clickx[3], clicky[3], keys[128];
-static struct timespec last[3];
+static int buttons[5], clicks[5], clickx[5], clicky[5], keys[128];
+static struct timespec last[5];
 static CGEventFlags modifiers(void) {
   CGEventFlags f = 0;
   if (keys[55] || keys[54])
@@ -176,6 +186,15 @@ static CGEventFlags modifiers(void) {
   return f;
 }
 int km_inject(int kind, int a, int b) {
+  // Injection runs on the session worker. Preserve local hardware events
+  // immediately after the final remote move, including when Mac is receiving.
+  static CGEventSourceRef source;
+  if (!source) {
+    source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!source)
+      return 0;
+    CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
+  }
   CGEventRef e = NULL;
   if (kind == KM_KEY) {
     int k = 0;
@@ -184,16 +203,16 @@ int km_inject(int kind, int a, int b) {
     if (k == 128 || !a)
       return 1; /* unsupported physical key */
     keys[k] = b;
-    e = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)k, b);
+    e = CGEventCreateKeyboardEvent(source, (CGKeyCode)k, b);
   } else if (kind == KM_WHEEL) {
-    e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2,
+    e = CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 2,
                                       (int)round(b / 3.0),
                                       (int)round(-a / 3.0));
   } else if (kind == KM_BUTTON || kind == KM_MOVE) {
     int x = a, y = b, i = 0;
     CGEventType t = kCGEventMouseMoved;
     if (kind == KM_BUTTON) {
-      if (a < 1 || a > 3 || !km_position(&x, &y))
+      if (a < 1 || a > 5 || !km_position(&x, &y))
         return 0;
       i = a - 1;
       buttons[i] = b;
@@ -201,7 +220,7 @@ int km_inject(int kind, int a, int b) {
           {kCGEventLeftMouseUp, kCGEventLeftMouseDown},
           {kCGEventRightMouseUp, kCGEventRightMouseDown},
           {kCGEventOtherMouseUp, kCGEventOtherMouseDown}};
-      t = types[i][!!b];
+      t = types[i < 2 ? i : 2][!!b];
       if (b) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -220,11 +239,12 @@ int km_inject(int kind, int a, int b) {
     else if (buttons[1]) {
       t = kCGEventRightMouseDragged;
       i = 1;
-    } else if (buttons[2]) {
-      t = kCGEventOtherMouseDragged;
-      i = 2;
+    } else {
+      for (int j = 2; j < 5; ++j) {
+        if (buttons[j]) { t = kCGEventOtherMouseDragged; i = j; break; }
+      }
     }
-    e = CGEventCreateMouseEvent(NULL, t, CGPointMake(x, y), (CGMouseButton)i);
+    e = CGEventCreateMouseEvent(source, t, CGPointMake(x, y), (CGMouseButton)i);
     if (e && kind == KM_BUTTON)
       CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks[i]);
   }

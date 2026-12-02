@@ -110,6 +110,7 @@ impl Desktop {
         // At an offset seam, keep the cursor on its screen when it points into a gap.
         self.screen_at(p).unwrap_or(&self.0[0]).clamp(target)
     }
+    #[cfg(windows)]
     pub fn center(&self, p: (i32, i32)) -> (i32, i32) {
         let r = self.screen_at(p).unwrap_or(&self.0[0]);
         (

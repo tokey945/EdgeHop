@@ -64,7 +64,7 @@ export function TransferCenter({connected, visible, peer}: {connected:boolean; v
     <p>{connected ? "已配对 · "+peer : "连接设备并完成配对后，即可双向传输。"}</p>
     <div className="transfer-tools">
       <div className="clipboard-setting">
-        <label className="clip-switch"><span><Clipboard size={17}/>自动同步剪贴板</span><input type="checkbox" role="switch" title="自动同步文字和图片" checked={view.enabled} onChange={toggle}/></label>
+        <label className="clip-switch"><span><Clipboard size={17}/>跨屏时同步剪贴板</span><input type="checkbox" role="switch" title="跨屏时同步文字和图片" checked={view.enabled} onChange={toggle}/></label>
         {connected && view.enabled && view.clipboard && <small role="status">{view.clipboard}</small>}
       </div>
       <button className="file-drop" data-over={drag} disabled={!connected || busy}
