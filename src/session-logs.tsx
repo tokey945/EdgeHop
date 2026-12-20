@@ -16,6 +16,7 @@ const labels: Record<string, string> = {
   slow_switch: "跨屏延迟",
   slow_input: "输入延迟",
   slow_share_tick: "共享延迟",
+  session_stall: "会话停顿",
   cursor_restore: "光标恢复",
   discovery: "设备发现",
 };
@@ -26,6 +27,7 @@ function warning(row: Entry) {
       "slow_switch",
       "slow_input",
       "slow_share_tick",
+      "session_stall",
       "cursor_restore",
       "discovery",
     ].includes(row.event) ||

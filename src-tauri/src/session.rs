@@ -350,6 +350,28 @@ impl Peer {
         Ok(())
     }
 }
+#[cfg(target_os = "macos")]
+mod activity {
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn km_begin_session_activity() -> *mut c_void;
+        fn km_end_session_activity(token: *mut c_void);
+    }
+
+    pub struct Guard(*mut c_void);
+    impl Guard {
+        pub fn begin() -> Self {
+            Self(unsafe { km_begin_session_activity() })
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { km_end_session_activity(self.0) }
+        }
+    }
+}
+
 fn run(
     controller: bool,
     ip: Ipv4Addr,
@@ -470,6 +492,8 @@ fn run(
         session.ui.peer_id = peer_id;
         session.ui.peer_side = side;
     }
+    #[cfg(target_os = "macos")]
+    let _activity = activity::Guard::begin();
     let can_drive = controller || (duplex && unsafe { input::km_permission(1) } != 0);
     socket.set_read_timeout(None).map_err(|e| e.to_string())?;
     let mut read = socket.try_clone().map_err(|e| e.to_string())?;
@@ -518,7 +542,11 @@ fn run(
         let mut perm = Instant::now();
         let mut health = Instant::now();
         let mut max_gap_ms = 0;
+        let mut last_stall = None::<Instant>;
+        let mut park_ms = 0;
         while live() {
+            let cycle = Instant::now();
+            let mut queue_ms = 0;
             if perm.elapsed() >= Duration::from_secs(1) {
                 if unsafe { km_granted(can_drive as i32) } == 0 {
                     return Err("系统输入权限已撤销".into());
@@ -552,7 +580,8 @@ fn run(
             let mut drained_net = 0;
             for _ in 0..128 {
                 match net_rx.try_recv() {
-                    Ok(m) => {
+                    Ok((received, m)) => {
+                        queue_ms = queue_ms.max(received.elapsed().as_millis());
                         drained_net += 1;
                         max_gap_ms = max_gap_ms.max(seen.elapsed().as_millis());
                         seen = Instant::now();
@@ -736,9 +765,21 @@ fn run(
                     &format!("elapsed_ms={}", tick_start.elapsed().as_millis()),
                 );
             }
+            let work_ms = cycle.elapsed().as_millis();
+            if (park_ms > 60 || work_ms >= 32 || queue_ms >= 32)
+                && last_stall.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                crate::logs::event("session_stall", &format!(
+                    "park_ms={park_ms} work_ms={work_ms} queue_ms={queue_ms} inbound={drained_net} outbound={drained_local}"
+                ));
+                last_stall = Some(Instant::now());
+            }
+            park_ms = 0;
             if drained_net < 128 && drained_local < 128 {
                 // Both producers wake us after enqueueing. A wake before park is retained.
+                let parked = Instant::now();
                 thread::park_timeout(Duration::from_millis(30));
+                park_ms = parked.elapsed().as_millis();
             }
         }
         Ok(())
@@ -771,7 +812,7 @@ fn run(
 }
 fn pump_messages(
     mut next: impl FnMut() -> Result<Msg>,
-    tx: mpsc::SyncSender<Msg>,
+    tx: mpsc::SyncSender<(Instant, Msg)>,
     worker: thread::Thread,
 ) {
     loop {
@@ -782,7 +823,7 @@ fn pump_messages(
                 break;
             }
         };
-        if tx.send(msg).is_err() {
+        if tx.send((Instant::now(), msg)).is_err() {
             break;
         }
         worker.unpark();
@@ -860,8 +901,8 @@ mod queue_tests {
         });
         assert_eq!(signal.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         assert_eq!(signal.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
-        assert_eq!(rx.recv().unwrap(), Msg::Back(1));
-        assert_eq!(rx.recv().unwrap(), Msg::Back(2));
+        assert_eq!(rx.recv().unwrap().1, Msg::Back(1));
+        assert_eq!(rx.recv().unwrap().1, Msg::Back(2));
         drop(rx);
         reader.join().unwrap();
     }

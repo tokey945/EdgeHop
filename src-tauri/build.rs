@@ -11,9 +11,11 @@ fn main() {
     if os == "macos" {
         cc::Build::new()
             .file("native/permissions.m")
+            .file("native/activity.m")
             .flag("-fobjc-arc")
             .compile("km_permissions");
         println!("cargo:rerun-if-changed=native/permissions.m");
+        println!("cargo:rerun-if-changed=native/activity.m");
         cc::Build::new()
             .file("native/clipboard.m")
             .compile("km_clipboard");
