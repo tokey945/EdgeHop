@@ -5,7 +5,7 @@ use crate::{
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::SyncSender,
         Mutex, OnceLock,
     },
@@ -62,7 +62,26 @@ impl Keymap {
         }
     }
 }
+static SENSITIVITY: AtomicU32 = AtomicU32::new(100);
+
+#[tauri::command]
+pub fn set_sensitivity(percent: u32) -> Result<()> {
+    if !(25..=300).contains(&percent) {
+        return Err("鼠标灵敏度仅支持 25% 到 300%".into());
+    }
+    SENSITIVITY.store(percent, Ordering::Relaxed);
+    Ok(())
+}
+
+fn scale_delta(delta: i32, percent: u32, remainder: &mut i64) -> i32 {
+    let scaled = i64::from(delta) * i64::from(percent) + *remainder;
+    *remainder = scaled % 100;
+    (scaled / 100).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 pub struct Capture {
+    motion_fraction: [i64; 2],
+    pending_input: Vec<Msg>,
     desktop: Desktop,
     pub mode: Mode,
     side: i32,
@@ -80,6 +99,8 @@ impl Capture {
         Self {
             desktop,
             mode: Mode::Local,
+            motion_fraction: [0; 2],
+            pending_input: Vec::new(),
             edge_after: Instant::now(),
             local_motion: [0; 2],
             reclaim: false,
@@ -93,9 +114,42 @@ impl Capture {
     }
     pub fn change_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        self.pending_input.clear();
         self.local_motion = [0; 2];
+        self.motion_fraction = [0; 2];
         self.reclaim = false;
         self.edge_after = Instant::now() + Duration::from_millis(180);
+    }
+    // The session worker calls this only after writing Enter to the same TCP stream.
+    // A peer that loses a simultaneous crossing ignores input without a receiver.
+    pub fn take_initial_motion(&mut self) -> Option<Msg> {
+        if self.mode == Mode::Pending
+            && matches!(self.pending_input.first(), Some(Msg::Input(MOVE, ..)))
+        {
+            Some(self.pending_input.remove(0))
+        } else {
+            None
+        }
+    }
+    pub fn activate_remote(&mut self) -> Result<()> {
+        if self.mode != Mode::Pending {
+            return Err("切换顺序无效".into());
+        }
+        for event in self.pending_input.drain(..) {
+            self.tx
+                .try_send(event)
+                .map_err(|_| "切换期间输入队列已满")?;
+        }
+        self.mode = Mode::Remote;
+        Ok(())
+    }
+    fn enqueue_input(&self, msg: Msg) -> bool {
+        // Only motion is safe to discard under backpressure. Never silently
+        // lose a button release, key release or control transition.
+        matches!(
+            self.tx.try_send(msg),
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(Msg::Input(MOVE, ..)))
+        )
     }
     fn observe(&mut self, k: i32, a: i32, b: i32) -> (bool, Option<Msg>) {
         let remote = self.mode == Mode::Remote;
@@ -112,7 +166,8 @@ impl Capture {
                 self.local_motion[1] = self.local_motion[1].saturating_add(b);
                 self.reclaim |= self.local_motion.iter().any(|v| v.unsigned_abs() >= 6);
             }
-            self.reclaim |= ((k == KEY || k == BUTTON) && b != 0) || k == WHEEL;
+            // Scroll momentum and synthetic wheel echoes do not establish ownership.
+            self.reclaim |= (k == KEY || k == BUTTON) && b != 0;
             if self.reclaim {
                 self.worker.unpark();
             }
@@ -125,9 +180,39 @@ impl Capture {
         {
             self.mode = Mode::Pending;
             (false, Some(Msg::Enter(a, b.clamp(0, 10000))))
-        } else if remote && (1..=4).contains(&k) {
-            let code = if k == KEY { self.keymap.map(a) } else { a };
-            (true, Some(Msg::Input(k, code, b)))
+        } else if (remote || self.mode == Mode::Pending) && (1..=4).contains(&k) {
+            let (a, b) = if k == MOVE {
+                let percent = SENSITIVITY.load(Ordering::Relaxed);
+                let dx = scale_delta(a, percent, &mut self.motion_fraction[0]);
+                let dy = scale_delta(b, percent, &mut self.motion_fraction[1]);
+                if dx == 0 && dy == 0 {
+                    return (true, None);
+                }
+                (dx, dy)
+            } else {
+                (if k == KEY { self.keymap.map(a) } else { a }, b)
+            };
+            if remote {
+                return (true, Some(Msg::Input(k, a, b)));
+            }
+            // Preserve the first stroke while Ready is in flight. Never merge across clicks.
+            if k == MOVE && self.pending_input.is_empty() {
+                self.worker.unpark();
+            }
+            if k == MOVE || k == WHEEL {
+                if let Some(Msg::Input(prev, x, y)) = self.pending_input.last_mut() {
+                    if *prev == k {
+                        *x = x.saturating_add(a);
+                        *y = y.saturating_add(b);
+                        return (true, None);
+                    }
+                }
+                if self.pending_input.len() >= 256 {
+                    return (true, None);
+                }
+            }
+            self.pending_input.push(Msg::Input(k, a, b));
+            (true, None)
         } else {
             (false, None)
         }
@@ -167,7 +252,7 @@ pub extern "C" fn km_event(k: i32, a: i32, b: i32) -> i32 {
     let Some(c) = guard.as_mut() else { return 0 };
     if k == 7
         || (k == 6 && c.mode != Mode::Local)
-        || (c.mode == Mode::Pending && (k == KEY || k == BUTTON))
+        || (c.pending_input.len() >= 256 && (k == KEY || k == BUTTON))
     {
         c.hook_failed = k == 7;
         c.worker.unpark();
@@ -176,7 +261,7 @@ pub extern "C" fn km_event(k: i32, a: i32, b: i32) -> i32 {
     }
     let (suppress, msg) = c.observe(k, a, b);
     if let Some(msg) = msg {
-        if c.tx.try_send(msg).is_err() {
+        if !c.enqueue_input(msg) {
             LIVE.store(false, Ordering::Release);
             c.worker.unpark();
             return 0;
@@ -446,6 +531,103 @@ mod tests {
         assert_eq!(c.observe(5, 1, 5000).1, None);
         c.edge_after = Instant::now();
         assert_eq!(c.observe(5, 1, 5000).1, Some(Msg::Enter(1, 5000)));
+    }
+    #[test]
+    fn wheel_never_reclaims_control() {
+        let (tx, _) = std::sync::mpsc::sync_channel(8);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::K3);
+        c.change_mode(Mode::Receiving);
+        c.edge_after = Instant::now();
+        for (x, y) in [(0, 120), (-120, 0), (0, 0), (0, -120)] {
+            assert_eq!(c.observe(WHEEL, x, y), (false, None));
+            assert!(!c.reclaim);
+        }
+        c.observe(BUTTON, 1, 1);
+        assert!(c.reclaim);
+    }
+    #[test]
+    fn initial_motion_can_precede_ready_but_never_overtakes_a_click() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::K3);
+        c.observe(5, 1, 5000);
+        c.observe(MOVE, 4, 1);
+        c.observe(MOVE, 2, 0);
+        assert_eq!(c.take_initial_motion(), Some(Msg::Input(MOVE, 6, 1)));
+        c.observe(BUTTON, 1, 1);
+        c.observe(MOVE, 3, 2);
+        assert_eq!(c.take_initial_motion(), None);
+        c.activate_remote().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Msg::Input(BUTTON, 1, 1));
+        assert_eq!(rx.try_recv().unwrap(), Msg::Input(MOVE, 3, 2));
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn handoff_buffers_motion_and_scroll_in_order() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::K3);
+        c.observe(5, 1, 5000);
+        for _ in 0..300 {
+            assert_eq!(c.observe(MOVE, 1, -1), (true, None));
+        }
+        c.observe(WHEEL, 0, 120);
+        c.observe(MOVE, 2, 0);
+        assert!(rx.try_recv().is_err());
+        c.activate_remote().unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                Msg::Input(MOVE, 300, -300),
+                Msg::Input(WHEEL, 0, 120),
+                Msg::Input(MOVE, 2, 0)
+            ]
+        );
+    }
+    #[test]
+    fn clicks_during_handoff_are_ordered_and_cancelled_on_collision() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::K3);
+        c.observe(5, 1, 5000);
+        for down in [1, 0] {
+            assert_eq!(c.observe(BUTTON, 1, down), (true, None));
+        }
+        assert!(rx.try_recv().is_err());
+        c.activate_remote().unwrap();
+        for down in [1, 0] {
+            assert_eq!(rx.try_recv().unwrap(), Msg::Input(BUTTON, 1, down));
+        }
+        c.change_mode(Mode::Pending);
+        c.observe(KEY, 56, 1);
+        c.change_mode(Mode::Receiving);
+        assert!(c.pending_input.is_empty());
+        assert!(c.activate_remote().is_err());
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn motion_burst_keeps_session_alive_and_preserves_queued_release() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let c = Capture::new(1, Desktop::single(640, 480), tx, Keymap::Physical);
+        assert!(c.enqueue_input(Msg::Input(BUTTON, 1, 0)));
+        for _ in 0..4096 {
+            assert!(c.enqueue_input(Msg::Input(MOVE, 3, -2)));
+        }
+        assert_eq!(rx.recv().unwrap(), Msg::Input(BUTTON, 1, 0));
+        assert!(c.enqueue_input(Msg::Input(MOVE, 1, 2)));
+        assert_eq!(rx.recv().unwrap(), Msg::Input(MOVE, 1, 2));
+        drop(rx);
+        assert!(!c.enqueue_input(Msg::Input(MOVE, 1, 2)));
+    }
+    #[test]
+    fn sensitivity_preserves_slow_motion_and_direction() {
+        let mut fraction = 0;
+        for (percent, expected) in [(25, 1), (100, 4), (175, 7), (300, 12)] {
+            for direction in [-1, 1] {
+                let total: i32 = (0..4)
+                    .map(|_| scale_delta(direction, percent, &mut fraction))
+                    .sum();
+                assert_eq!(total, direction * expected);
+                assert_eq!(fraction, 0);
+            }
+        }
     }
     #[test]
     fn k3_layout_is_reversible() {

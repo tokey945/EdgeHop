@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod desktop;
+mod discovery;
 mod input;
 mod logs;
 mod session;
@@ -10,6 +11,7 @@ fn main() {
         .setup(|app| {
             use tauri::Manager;
             logs::init(app.path().app_log_dir()?)?;
+            discovery::init(&app.path().app_local_data_dir()?)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -21,6 +23,7 @@ fn main() {
             sharing::file_end,
             sharing::file_abort,
             input::enter_peer,
+            input::set_sensitivity,
             logs::open_logs,
             logs::recent_logs,
             session::start,

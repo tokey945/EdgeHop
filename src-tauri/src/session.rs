@@ -21,6 +21,8 @@ pub struct Status {
     phase: String,
     detail: String,
     code: String,
+    nearby: Vec<crate::discovery::Device>,
+    peer_id: String,
     peer: String,
     local_name: String,
     peer_name: String,
@@ -34,7 +36,7 @@ struct State {
     confirmed: bool,
     cancelled: bool,
 }
-fn clean_name(name: &str) -> String {
+pub(crate) fn clean_name(name: &str) -> String {
     name.trim()
         .chars()
         .filter(|c| !c.is_control())
@@ -62,6 +64,8 @@ fn state() -> &'static Mutex<State> {
                 phase: "idle".into(),
                 detail: "尚未连接".into(),
                 code: String::new(),
+                nearby: Vec::new(),
+                peer_id: String::new(),
                 peer: String::new(),
                 local_name: computer_name(),
                 peer_name: String::new(),
@@ -84,7 +88,9 @@ fn phase(p: &str, detail: &str) {
 }
 #[tauri::command]
 pub fn status() -> Status {
-    state().lock().unwrap().ui.clone()
+    let mut ui = state().lock().unwrap().ui.clone();
+    ui.nearby = crate::discovery::nearby();
+    ui
 }
 #[tauri::command]
 pub fn confirm(code: String) -> Result<()> {
@@ -103,6 +109,9 @@ pub fn stop() {
     let mut s = state().lock().unwrap();
     s.cancelled = true;
     LIVE.store(false, Ordering::Release);
+    if matches!(s.ui.phase.as_str(), "local" | "remote" | "receiving") {
+        return;
+    }
     if let Some(socket) = &s.socket {
         let _ = socket.shutdown(Shutdown::Both);
     }
@@ -110,7 +119,7 @@ pub fn stop() {
 fn live() -> bool {
     LIVE.load(Ordering::Acquire)
 }
-fn lan(ip: Ipv4Addr) -> bool {
+pub(crate) fn lan(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || ip.is_loopback()
 }
 #[tauri::command]
@@ -120,6 +129,8 @@ pub fn start(
     address: String,
     side: String,
     keymap: Option<Keymap>,
+    sensitivity: Option<u32>,
+    device_id: Option<String>,
 ) -> Result<()> {
     let controller = match role.as_str() {
         "controller" => true,
@@ -145,8 +156,10 @@ pub fn start(
         if s.ui.phase != "idle" {
             return Err("已有连接任务".into());
         }
+        input::set_sensitivity(sensitivity.unwrap_or(100))?;
         s.ui.phase = "starting".into();
         s.ui.detail = "正在检查系统权限…".into();
+        s.ui.peer_id.clear();
         s.ui.peer.clear();
         s.ui.peer_platform.clear();
         s.ui.peer_name.clear();
@@ -160,11 +173,57 @@ pub fn start(
     thread::spawn(move || {
         let started = Instant::now();
         crate::logs::event("start", &format!("role={role} target={ip} side={side}"));
-        let result = run(controller, ip, side, downloads, keymap.unwrap_or_default());
+        let mut peer = Peer {
+            expected: device_id.filter(|_| controller),
+            verified: false,
+        };
+        let mut target = ip;
+        let mut delay = 1;
+        let result = loop {
+            if controller {
+                if let Some(addr) = peer.address() {
+                    target = addr;
+                }
+            }
+            let attempt = run(
+                controller,
+                target,
+                side,
+                downloads.clone(),
+                keymap.unwrap_or_default(),
+                &mut peer,
+            );
+            let mut current = state().lock().unwrap();
+            current.socket.take();
+            if current.cancelled || !peer.verified || attempt.is_ok() {
+                break attempt;
+            }
+            if matches!(current.ui.phase.as_str(), "local" | "receiving" | "remote") {
+                delay = 1;
+            }
+            crate::logs::event("retry", &format!("delay={delay}s reason={attempt:?}"));
+            current.ui.phase = "retrying".into();
+            current.ui.detail = format!("连接中断，{delay} 秒后尝试重连");
+            current.ui.peer.clear();
+            current.confirmed = false;
+            LIVE.store(true, Ordering::Release);
+            drop(current);
+            for _ in 0..delay * 10 {
+                if !live() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if !live() {
+                break Ok(());
+            }
+            delay = (delay * 2).min(8);
+        };
         LIVE.store(false, Ordering::Release);
         let mut s = state().lock().unwrap();
         s.socket.take();
-        s.ui.phase = "idle".into();
+        let last_phase = std::mem::replace(&mut s.ui.phase, "idle".into());
+        s.ui.peer_id.clear();
         s.ui.peer.clear();
         s.ui.peer_platform.clear();
         s.ui.peer_name.clear();
@@ -174,7 +233,7 @@ pub fn start(
             &format!(
                 "duration_ms={} phase={} cancelled={} result={:?}",
                 started.elapsed().as_millis(),
-                s.ui.phase,
+                last_phase,
                 s.cancelled,
                 result
             ),
@@ -211,7 +270,15 @@ fn connect(controller: bool, ip: Ipv4Addr) -> Result<TcpStream> {
                     .unwrap_or_else(|| "查看系统网络设置获取 IPv4".into())
             ),
         );
+        let name = state().lock().unwrap().ui.local_name.clone();
+        let mut next = Instant::now();
         while live() {
+            if Instant::now() >= next {
+                if let Err(e) = crate::discovery::advertise(&name) {
+                    crate::logs::event("discovery", &e.to_string());
+                }
+                next = Instant::now() + Duration::from_secs(2);
+            }
             match l.accept() {
                 Ok((s, SocketAddr::V4(a))) if lan(*a.ip()) => return Ok(s),
                 Ok(_) => continue,
@@ -224,12 +291,51 @@ fn connect(controller: bool, ip: Ipv4Addr) -> Result<TcpStream> {
         Err("已停止".into())
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum LinkState {
+    Healthy,
+    Release,
+    Expired,
+}
+
+fn link_state(silence: Duration) -> LinkState {
+    if silence >= Duration::from_secs(10) {
+        LinkState::Expired
+    } else if silence >= Duration::from_millis(1500) {
+        LinkState::Release
+    } else {
+        LinkState::Healthy
+    }
+}
+
+struct Peer {
+    expected: Option<String>,
+    verified: bool,
+}
+impl Peer {
+    fn address(&self) -> Option<Ipv4Addr> {
+        let id = self.expected.as_ref()?;
+        crate::discovery::nearby()
+            .into_iter()
+            .find(|d| &d.id == id)?
+            .ip
+            .parse()
+            .ok()
+    }
+    fn check(&self, actual: &str) -> Result<()> {
+        if self.expected.as_deref().is_some_and(|id| id != actual) {
+            return Err("设备身份不匹配，请核对接收端并重新选择设备".into());
+        }
+        Ok(())
+    }
+}
 fn run(
     controller: bool,
     ip: Ipv4Addr,
     side: i32,
     downloads: Option<std::path::PathBuf>,
     keymap: Keymap,
+    peer: &mut Peer,
 ) -> Result<()> {
     let desktop = crate::desktop::Desktop::read()?;
     if unsafe { input::km_permission(controller as i32) } == 0 {
@@ -254,8 +360,16 @@ fn run(
     socket
         .set_write_timeout(Some(Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;
-    let (code, cipher, platform, names_supported, images_supported, duplex) =
-        wire::handshake(&mut socket, controller)?;
+    let wire::Handshake {
+        code,
+        cipher,
+        platform,
+        names_supported,
+        images_supported,
+        duplex,
+        peer_id,
+    } = wire::handshake(&mut socket, controller, crate::discovery::identity())?;
+    peer.check(&peer_id)?;
     {
         let mut s = state().lock().unwrap();
         crate::logs::event(
@@ -263,13 +377,18 @@ fn run(
             &format!("peer={} platform={platform}", s.ui.peer),
         );
         s.ui.peer_platform = platform.clone();
-        s.ui.phase = if controller { "waiting" } else { "pairing" }.into();
+        s.ui.phase = if controller || peer.verified {
+            "waiting"
+        } else {
+            "pairing"
+        }
+        .into();
         s.ui.detail = "等待接收端允许连接".into();
         s.ui.code = code;
     }
     let deadline = Instant::now() + Duration::from_secs(90);
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-    while !controller && live() && !state().lock().unwrap().confirmed {
+    while !controller && !peer.verified && live() && !state().lock().unwrap().confirmed {
         match socket.peek(&mut [0; 1]) {
             Ok(0) => return Err("对端取消配对".into()),
             Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.to_string()),
@@ -312,6 +431,9 @@ fn run(
     } else {
         side
     };
+    peer.expected = Some(peer_id.clone());
+    peer.verified = true;
+    state().lock().unwrap().ui.peer_id = peer_id;
     let can_drive = controller || (duplex && unsafe { input::km_permission(1) } != 0);
     socket.set_read_timeout(None).map_err(|e| e.to_string())?;
     let mut read = socket.try_clone().map_err(|e| e.to_string())?;
@@ -400,6 +522,7 @@ fn run(
                         seen = Instant::now();
                         match m {
                             Msg::Pulse => {}
+                            Msg::Goodbye => return Ok(()),
                             msg @ (Msg::ImageStart(..)
                             | Msg::ImageChunk(_)
                             | Msg::Clipboard(_)
@@ -432,6 +555,7 @@ fn run(
                                     }
                                     c.change_mode(Mode::Receiving);
                                 }
+                                enter_sent = None;
                                 entry_height = y;
                                 receiver = Some(Receiver::enter(desktop.clone(), s, y)?);
                                 wire::send(&mut socket, &cipher, &Msg::Ready)?;
@@ -454,7 +578,7 @@ fn run(
                                 }
                                 #[cfg(target_os = "macos")]
                                 input::associate_cursor(false)?;
-                                c.mode = Mode::Remote;
+                                c.activate_remote()?;
                                 drop(cap);
                                 sharing.handoff();
                                 phase("remote", "正在控制接收端");
@@ -493,11 +617,16 @@ fn run(
                     Err(TryRecvError::Disconnected) => return Err("对端断开或连接超时".into()),
                 }
             }
-            let timeout = if receiver.is_some() {
-                Duration::from_millis(1500)
-            } else {
-                Duration::from_secs(10)
-            };
+            // Release injected keys promptly, but allow a transient network gap
+            // to recover on the existing connection.
+            if receiver.is_some() && link_state(seen.elapsed()) == LinkState::Release {
+                receiver.take();
+                if let Some(c) = input::capture().lock().unwrap().as_mut() {
+                    c.change_mode(Mode::Local);
+                }
+                wire::send(&mut socket, &cipher, &Msg::Back(entry_height))?;
+                phase("local", "网络响应延迟，已释放远端按键并收回控制");
+            }
             if health.elapsed() >= Duration::from_secs(60) {
                 crate::logs::event(
                     "health",
@@ -510,7 +639,7 @@ fn run(
                 health = Instant::now();
                 max_gap_ms = 0;
             }
-            if seen.elapsed() > timeout {
+            if link_state(seen.elapsed()) == LinkState::Expired {
                 return Err(format!(
                     "心跳超时，距上次收到数据 {} ms",
                     seen.elapsed().as_millis()
@@ -547,12 +676,30 @@ fn run(
                     Err(_) => break,
                 }
             }
+            if enter_sent.is_some() {
+                let motion = input::capture()
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(Capture::take_initial_motion);
+                if let Some(motion) = motion {
+                    input_start.get_or_insert_with(Instant::now);
+                    wire::send(&mut socket, &cipher, &motion)?;
+                }
+            }
             if probe_sent.is_none() && input_start.is_some() && Instant::now() >= next_probe {
                 wire::send(&mut socket, &cipher, &Msg::Probe)?;
                 probe_sent = input_start;
                 next_probe = Instant::now() + Duration::from_millis(100);
             }
+            let tick_start = Instant::now();
             sharing.tick(|msg| wire::send(&mut socket, &cipher, msg))?;
+            if tick_start.elapsed() >= Duration::from_millis(16) {
+                crate::logs::event(
+                    "slow_share_tick",
+                    &format!("elapsed_ms={}", tick_start.elapsed().as_millis()),
+                );
+            }
             if drained_net < 128 && drained_local < 128 {
                 // Both producers wake us after enqueueing. A wake before park is retained.
                 thread::park_timeout(Duration::from_millis(30));
@@ -560,6 +707,9 @@ fn run(
         }
         Ok(())
     })();
+    if !live() {
+        let _ = wire::send(&mut socket, &cipher, &Msg::Goodbye);
+    }
     let _ = socket.shutdown(Shutdown::Both);
     drop(net_rx); // Release a reader blocked on a full queue before joining it.
     drop(receiver);
@@ -611,7 +761,14 @@ fn sample(samples: &mut std::collections::VecDeque<u64>, start: Instant, index: 
     if samples.len() == 256 {
         samples.pop_front();
     }
-    samples.push_back(start.elapsed().as_micros() as u64);
+    let elapsed = start.elapsed().as_micros() as u64;
+    if elapsed >= 32_000 {
+        crate::logs::event(
+            ["slow_switch", "slow_input"][index],
+            &format!("rtt_us={elapsed}"),
+        );
+    }
+    samples.push_back(elapsed);
     let mut sorted: Vec<_> = samples.iter().copied().collect();
     sorted.sort_unstable();
     let ms = |pct: usize| sorted[(sorted.len() * pct).div_ceil(100) - 1] as f64 / 1000.0;
@@ -629,6 +786,24 @@ extern "C" {
 
 #[cfg(test)]
 mod queue_tests {
+    #[test]
+    fn reconnect_rejects_another_device_at_same_address() {
+        let peer = Peer {
+            expected: Some("known".into()),
+            verified: true,
+        };
+        assert!(peer.check("known").is_ok());
+        assert!(peer.check("unknown").is_err());
+    }
+    #[test]
+    fn transient_silence_releases_control_without_expiring_session() {
+        assert_eq!(link_state(Duration::from_millis(1499)), LinkState::Healthy);
+        assert_eq!(link_state(Duration::from_millis(1500)), LinkState::Release);
+        assert_eq!(link_state(Duration::from_millis(5909)), LinkState::Release);
+        assert_eq!(link_state(Duration::ZERO), LinkState::Healthy);
+        assert_eq!(link_state(Duration::from_secs(10)), LinkState::Expired);
+    }
+
     use super::*;
     #[test]
     fn slow_consumer_preserves_order_and_shutdown_releases_reader() {

@@ -12,6 +12,7 @@ pub type Cipher = Arc<Mutex<TransportState>>;
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum Msg {
     Accept,
+    Goodbye,
     DeviceName(String),
     Clipboard(String),
     ImageStart(u32, u32),
@@ -48,15 +49,30 @@ fn frame_write(s: &mut TcpStream, data: &[u8]) -> Result<()> {
     bytes.extend_from_slice(data);
     s.write_all(&bytes).map_err(|e| e.to_string())
 }
-pub fn handshake(
-    s: &mut TcpStream,
-    controller: bool,
-) -> Result<(String, Cipher, String, bool, bool, bool)> {
+const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+pub fn generate_keys() -> Result<snow::Keypair> {
+    Builder::new(PATTERN.parse().map_err(|e: snow::Error| e.to_string())?)
+        .generate_keypair()
+        .map_err(|e| e.to_string())
+}
+pub fn fingerprint(public: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(public))
+}
+pub struct Handshake {
+    pub code: String,
+    pub cipher: Cipher,
+    pub platform: String,
+    pub names_supported: bool,
+    pub images_supported: bool,
+    pub duplex: bool,
+    pub peer_id: String,
+}
+pub fn handshake(s: &mut TcpStream, controller: bool, keys: &snow::Keypair) -> Result<Handshake> {
     // macOS can pass the listener's O_NONBLOCK flag to an accepted socket.
     s.set_nonblocking(false).map_err(|e| e.to_string())?;
     let err = |e: snow::Error| e.to_string();
-    let builder = Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().map_err(err)?);
-    let keys = builder.generate_keypair().map_err(err)?;
+    let builder = Builder::new(PATTERN.parse().map_err(err)?);
+
     let b = builder
         .local_private_key(&keys.private)
         .prologue(b"edgehop session v2");
@@ -117,14 +133,15 @@ pub fn handshake(
         .map(|x| format!("{:02X}{:02X}", x[0], x[1]))
         .collect::<Vec<_>>()
         .join("-");
-    Ok((
+    Ok(Handshake {
+        peer_id: fingerprint(h.get_remote_static().ok_or("缺少对端身份")?),
         code,
-        Arc::new(Mutex::new(h.into_transport_mode().map_err(err)?)),
+        cipher: Arc::new(Mutex::new(h.into_transport_mode().map_err(err)?)),
         platform,
         names_supported,
         images_supported,
         duplex,
-    ))
+    })
 }
 pub fn send(s: &mut TcpStream, c: &Cipher, msg: &Msg) -> Result<()> {
     let data = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
@@ -158,7 +175,15 @@ mod tests {
             let mut s = l.accept().unwrap().0;
             s.set_nonblocking(true).unwrap();
             accepted.send(()).unwrap();
-            let (code, c, platform, names, images, duplex) = handshake(&mut s, false).unwrap();
+            let Handshake {
+                code,
+                cipher: c,
+                platform,
+                names_supported: names,
+                images_supported: images,
+                duplex,
+                ..
+            } = handshake(&mut s, false, &generate_keys().unwrap()).unwrap();
             assert!(names && images && duplex);
             assert_eq!(platform, std::env::consts::OS);
             assert_eq!(recv(&mut s, &c).unwrap(), Msg::Enter(1, 5000));
@@ -170,7 +195,15 @@ mod tests {
         });
         let mut s = TcpStream::connect(addr).unwrap();
         ready.recv().unwrap();
-        let (code, c, platform, names, images, duplex) = handshake(&mut s, true).unwrap();
+        let Handshake {
+            code,
+            cipher: c,
+            platform,
+            names_supported: names,
+            images_supported: images,
+            duplex,
+            ..
+        } = handshake(&mut s, true, &generate_keys().unwrap()).unwrap();
         assert!(names && images && duplex);
         assert_eq!(platform, std::env::consts::OS);
         send(&mut s, &c, &Msg::Enter(1, 5000)).unwrap();
