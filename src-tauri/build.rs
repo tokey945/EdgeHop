@@ -10,6 +10,11 @@ fn main() {
     cc::Build::new().file(file).compile("km_input");
     if os == "macos" {
         cc::Build::new()
+            .file("native/permissions.m")
+            .flag("-fobjc-arc")
+            .compile("km_permissions");
+        println!("cargo:rerun-if-changed=native/permissions.m");
+        cc::Build::new()
             .file("native/clipboard.m")
             .compile("km_clipboard");
         println!("cargo:rerun-if-changed=native/clipboard.m");

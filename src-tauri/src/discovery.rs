@@ -18,7 +18,8 @@ static DEVICES: Mutex<Vec<(Device, Instant)>> = Mutex::new(Vec::new());
 pub struct Device {
     pub id: String,
     pub name: String,
-    #[serde(skip)]
+    // Only trust the UDP source address, but include it in the UI response.
+    #[serde(skip_deserializing)]
     pub ip: String,
 }
 
@@ -162,6 +163,8 @@ mod tests {
         record("", Ipv4Addr::new(192, 168, 31, 251), packet.as_bytes());
         assert_eq!(nearby().len(), 1);
         assert_eq!(nearby()[0].ip, "192.168.31.251");
+        let response = serde_json::to_value(nearby()).unwrap();
+        assert_eq!(response[0]["ip"], "192.168.31.251");
         DEVICES.lock().unwrap()[0].1 -= TTL;
         assert!(nearby().is_empty());
     }

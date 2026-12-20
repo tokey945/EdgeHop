@@ -65,9 +65,15 @@ pub struct Handshake {
     pub names_supported: bool,
     pub images_supported: bool,
     pub duplex: bool,
+    pub requested_side: Option<i32>,
     pub peer_id: String,
 }
-pub fn handshake(s: &mut TcpStream, controller: bool, keys: &snow::Keypair) -> Result<Handshake> {
+pub fn handshake(
+    s: &mut TcpStream,
+    controller: bool,
+    keys: &snow::Keypair,
+    receiver_side: i32,
+) -> Result<Handshake> {
     // macOS can pass the listener's O_NONBLOCK flag to an accepted socket.
     s.set_nonblocking(false).map_err(|e| e.to_string())?;
     let err = |e: snow::Error| e.to_string();
@@ -87,7 +93,15 @@ pub fn handshake(s: &mut TcpStream, controller: bool, keys: &snow::Keypair) -> R
     let mut names_supported = false;
     let mut images_supported = false;
     let mut duplex = false;
-    let duplex_caps = format!("{}+duplex+image+name", std::env::consts::OS);
+    // Keep the existing suffix so older controllers still negotiate duplex.
+    // Layout remains authoritative and is sent from the controller's perspective.
+    let hint = match (controller, receiver_side) {
+        (false, -1) => "peer-left+",
+        (false, 1) => "peer-right+",
+        _ => "",
+    };
+    let mut requested_side = None;
+    let duplex_caps = format!("{hint}{}+duplex+image+name", std::env::consts::OS);
     let image_caps = format!("{}+image+name", std::env::consts::OS);
     let extended = format!("{}+name", std::env::consts::OS);
     for turn in 0..3 {
@@ -118,7 +132,21 @@ pub fn handshake(s: &mut TcpStream, controller: bool, keys: &snow::Keypair) -> R
                 images_supported = os.ends_with(b"+image");
                 let os = os.strip_suffix(b"+image").unwrap_or(os);
                 duplex = os.ends_with(b"+duplex");
-                platform = match os.strip_suffix(b"+duplex").unwrap_or(os) {
+                let os = os.strip_suffix(b"+duplex").unwrap_or(os);
+                let os = if controller && duplex {
+                    if let Some(platform) = os.strip_prefix(b"peer-left+") {
+                        requested_side = Some(-1);
+                        platform
+                    } else if let Some(platform) = os.strip_prefix(b"peer-right+") {
+                        requested_side = Some(1);
+                        platform
+                    } else {
+                        os
+                    }
+                } else {
+                    os
+                };
+                platform = match os {
                     b"windows" => "windows",
                     b"macos" => "macos",
                     _ => "",
@@ -141,6 +169,7 @@ pub fn handshake(s: &mut TcpStream, controller: bool, keys: &snow::Keypair) -> R
         names_supported,
         images_supported,
         duplex,
+        requested_side,
     })
 }
 pub fn send(s: &mut TcpStream, c: &Cipher, msg: &Msg) -> Result<()> {
@@ -168,6 +197,11 @@ mod tests {
     use super::*;
     #[test]
     fn authenticated_loopback() {
+        for side in [-1, 0, 1] {
+            check_layout(side);
+        }
+    }
+    fn check_layout(side: i32) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let (accepted, ready) = std::sync::mpsc::channel();
@@ -183,7 +217,7 @@ mod tests {
                 images_supported: images,
                 duplex,
                 ..
-            } = handshake(&mut s, false, &generate_keys().unwrap()).unwrap();
+            } = handshake(&mut s, false, &generate_keys().unwrap(), side).unwrap();
             assert!(names && images && duplex);
             assert_eq!(platform, std::env::consts::OS);
             assert_eq!(recv(&mut s, &c).unwrap(), Msg::Enter(1, 5000));
@@ -202,8 +236,10 @@ mod tests {
             names_supported: names,
             images_supported: images,
             duplex,
+            requested_side,
             ..
-        } = handshake(&mut s, true, &generate_keys().unwrap()).unwrap();
+        } = handshake(&mut s, true, &generate_keys().unwrap(), 0).unwrap();
+        assert_eq!(requested_side, (side != 0).then_some(side));
         assert!(names && images && duplex);
         assert_eq!(platform, std::env::consts::OS);
         send(&mut s, &c, &Msg::Enter(1, 5000)).unwrap();

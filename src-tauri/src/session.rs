@@ -23,6 +23,7 @@ pub struct Status {
     code: String,
     nearby: Vec<crate::discovery::Device>,
     peer_id: String,
+    peer_side: i32,
     peer: String,
     local_name: String,
     peer_name: String,
@@ -32,6 +33,7 @@ pub struct Status {
 }
 struct State {
     ui: Status,
+    receiver_side: i32,
     socket: Option<TcpStream>,
     confirmed: bool,
     cancelled: bool,
@@ -66,6 +68,7 @@ fn state() -> &'static Mutex<State> {
                 code: String::new(),
                 nearby: Vec::new(),
                 peer_id: String::new(),
+                peer_side: 0,
                 peer: String::new(),
                 local_name: computer_name(),
                 peer_name: String::new(),
@@ -74,6 +77,7 @@ fn state() -> &'static Mutex<State> {
                 metrics: Default::default(),
             },
             socket: None,
+            receiver_side: 0,
             confirmed: false,
             cancelled: false,
         })
@@ -122,6 +126,25 @@ fn live() -> bool {
 pub(crate) fn lan(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || ip.is_loopback()
 }
+fn parse_side(side: &str, controller: bool) -> Result<i32> {
+    match side {
+        "left" => Ok(-1),
+        "right" => Ok(1),
+        "auto" if !controller => Ok(0),
+        _ => Err("屏幕位置无效".into()),
+    }
+}
+
+#[tauri::command]
+pub fn set_receiver_side(side: String) -> Result<()> {
+    let mut s = state().lock().unwrap();
+    if s.ui.phase != "listening" || s.socket.is_some() {
+        return Err("已收到连接请求，停止共享后可重新设置位置".into());
+    }
+    s.receiver_side = parse_side(&side, false)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn start(
     app: tauri::AppHandle,
@@ -146,11 +169,7 @@ pub fn start(
     } else {
         Ipv4Addr::UNSPECIFIED
     };
-    let side = match side.as_str() {
-        "left" => -1,
-        "right" => 1,
-        _ => return Err("屏幕位置无效".into()),
-    };
+    let side = parse_side(&side, controller)?;
     {
         let mut s = state().lock().unwrap();
         if s.ui.phase != "idle" {
@@ -160,6 +179,8 @@ pub fn start(
         s.ui.phase = "starting".into();
         s.ui.detail = "正在检查系统权限…".into();
         s.ui.peer_id.clear();
+        s.ui.peer_side = 0;
+        s.receiver_side = if controller { 0 } else { side };
         s.ui.peer.clear();
         s.ui.peer_platform.clear();
         s.ui.peer_name.clear();
@@ -340,20 +361,22 @@ fn run(
     let desktop = crate::desktop::Desktop::read()?;
     if unsafe { input::km_permission(controller as i32) } == 0 {
         return Err(
-            "请在系统设置的隐私与安全性中允许辅助功能；主控还需输入监控，然后重新打开应用".into(),
+            "请按工作台的 Mac 系统权限指引允许控制本机，主控还需输入监控。授权后请重新打开应用。"
+                .into(),
         );
     }
     let mut socket = connect(controller, ip)?;
     socket.set_nodelay(true).map_err(|e| e.to_string())?;
     let clone = || socket.try_clone().map_err(|e| e.to_string());
-    {
+    let receiver_side = {
         let mut s = state().lock().unwrap();
         if !live() {
             return Ok(());
         }
         s.socket = Some(clone()?);
         s.ui.peer = socket.peer_addr().map_err(|e| e.to_string())?.to_string();
-    }
+        s.receiver_side
+    };
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
@@ -367,8 +390,14 @@ fn run(
         names_supported,
         images_supported,
         duplex,
+        requested_side,
         peer_id,
-    } = wire::handshake(&mut socket, controller, crate::discovery::identity())?;
+    } = wire::handshake(
+        &mut socket,
+        controller,
+        crate::discovery::identity(),
+        receiver_side,
+    )?;
     peer.check(&peer_id)?;
     {
         let mut s = state().lock().unwrap();
@@ -421,6 +450,7 @@ fn run(
         state().lock().unwrap().ui.peer_name = clean_name(&name);
     }
     let side = if duplex && controller {
+        let side = requested_side.map_or(side, |peer_side| -peer_side);
         wire::send(&mut socket, &cipher, &Msg::Layout(side))?;
         side
     } else if duplex {
@@ -428,12 +458,18 @@ fn run(
             Msg::Layout(n @ (-1 | 1)) => -n,
             _ => return Err("对端布局无效".into()),
         }
-    } else {
+    } else if controller {
         side
+    } else {
+        1
     };
     peer.expected = Some(peer_id.clone());
     peer.verified = true;
-    state().lock().unwrap().ui.peer_id = peer_id;
+    {
+        let mut session = state().lock().unwrap();
+        session.ui.peer_id = peer_id;
+        session.ui.peer_side = side;
+    }
     let can_drive = controller || (duplex && unsafe { input::km_permission(1) } != 0);
     socket.set_read_timeout(None).map_err(|e| e.to_string())?;
     let mut read = socket.try_clone().map_err(|e| e.to_string())?;
@@ -729,7 +765,7 @@ fn run(
     }
     let _ = reader.join();
     if failed {
-        return Err("系统输入监听启动失败或已被禁用。Mac 主控请检查 EdgeHop 的辅助功能与输入监控权限，然后退出并重新打开。".into());
+        return Err("系统输入监听启动失败或已被禁用。Mac 用户请在 EdgeHop 设置中检查系统权限，然后退出并重新打开。".into());
     }
     result
 }
